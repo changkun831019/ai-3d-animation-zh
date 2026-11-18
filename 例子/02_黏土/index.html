@@ -1,0 +1,712 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D 讲解动画</title>
+<!-- three.js 从国内镜像加载；在国外打不开的话，把两处 registry.npmmirror.com/three/0.180.0/files 换成 cdn.jsdelivr.net/npm/three@0.180.0 -->
+<script type="importmap">
+{"imports":{
+  "three":"https://registry.npmmirror.com/three/0.180.0/files/build/three.module.min.js",
+  "three/addons/":"https://registry.npmmirror.com/three/0.180.0/files/examples/jsm/"
+}}
+</script>
+<style>
+@font-face{font-family:"TitleHeavy";src:local("FZLTTHK--GBK1-0"),local("Lantinghei SC Heavy"),local("PingFangSC-Semibold"),local("MicrosoftYaHei-Bold"),local("Microsoft YaHei Bold"),local("NotoSansCJKsc-Black"),local("SourceHanSansSC-Heavy");font-weight:100 900}
+html,body{margin:0;height:100%;background:#0d0d0d;overflow:hidden}
+#out{position:absolute;inset:0;margin:auto;max-width:100vw;max-height:100vh;display:block}
+#hint{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;color:#fff;font:600 26px/1.5 "PingFang SC","Microsoft YaHei",sans-serif;background:rgba(0,0,0,.45);cursor:pointer;text-align:center}
+#hint small{font-weight:400;font-size:16px;opacity:.85}
+#bar{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);display:flex;gap:8px;align-items:center;padding:8px 10px;border-radius:12px;background:rgba(20,20,20,.75);color:#eee;font:14px "PingFang SC","Microsoft YaHei",sans-serif;opacity:0;transition:opacity .25s;white-space:nowrap}
+body:hover #bar{opacity:1}
+#bar button,#bar label{font:inherit;color:#111;background:#f2f2f2;border:0;border-radius:8px;padding:6px 12px;cursor:pointer}
+#bar input[type=range]{width:240px}
+#bar input[type=file]{display:none}
+body.rec #bar,body.auto #bar,body.auto #hint{display:none}
+</style>
+</head>
+<body>
+<canvas id="out"></canvas>
+<div id="hint">点一下开始播放<small>空格：暂停／继续　R：重播　鼠标移到底部：进度条、配音、录成视频</small></div>
+<div id="bar">
+  <button id="bPlay">暂停</button><button id="bRe">重播</button>
+  <input id="seek" type="range" min="0" max="1000" value="0"><span id="tm">0.0s</span>
+  <label>配音<input id="fVoice" type="file" accept="audio/*"></label>
+  <button id="bRec">录成视频</button>
+</div>
+<script>
+// 加载失败时在页面上说一声（多半是网络没取到 three.js）
+setTimeout(function () { if (!window.__film) { var h = document.getElementById('hint'); h.style.display = 'flex'; h.innerHTML = '画面没加载出来<small>多半是 three.js 没下载下来：检查网络，或按网页开头的注释换一个地址</small>'; } }, 12000);
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
+import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+
+// ===================== 底座：不正常老师 · 中文 3D 讲解动画 v0.2（MIT）=====================
+// 管：画面尺寸、时间、中文字幕和标注、音效、配音对时间、录成视频。别改这一段，场景写在文件最后的 start({...}) 里。
+// 规矩：每一帧的样子只由时间 t 决定（不要在每帧里累加），这样拖到哪一秒都对，录视频也不出错。
+
+const Q = new URLSearchParams(location.search);
+const AUTO = Q.has('auto');                 // ?auto=1：打开就播（录制工具用）
+const SCALE = +(Q.get('scale') || 1);       // ?scale=2：按两倍分辨率出（1080p → 4K）
+if (AUTO) document.body.classList.add('auto');
+
+// ---------- 曲线：别用匀速 ----------
+const clamp01 = x => x < 0 ? 0 : x > 1 ? 1 : x;
+const lerp = (a, b, u) => a + (b - a) * u;
+const E = {
+  lin: x => x,
+  eo: x => 1 - Math.pow(1 - x, 3),                       // 快出慢停：东西到位
+  eo5: x => 1 - Math.pow(1 - x, 5),
+  ei: x => x * x * x,                                      // 慢起快走：离场
+  eio: x => x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2,   // 镜头：慢起慢停
+  back: (x, s = 1.7) => 1 + (s + 1) * Math.pow(x - 1, 3) + s * Math.pow(x - 1, 2),  // 冲过头一点再回来
+  spring: (x, k = 7, z = .32) => x <= 0 ? 0 : x >= 3 ? 1 : 1 - Math.exp(-z * k * x) * Math.cos(k * Math.sqrt(1 - z * z) * x),
+};
+const r = (t, t0, d, e = E.eo) => e(clamp01((t - t0) / d));                       // 从 t0 起 d 秒走完：0→1
+const win = (t, a, b, fi = .3, fo = .3) => Math.min(clamp01((t - a) / fi), clamp01((b - t) / fo));  // a 到 b 之间可见
+const stag = (t, t0, i, step, d, e = E.eo) => r(t, t0 + i * step, d, e);        // 一排东西依次出场
+const pop = (t, t0, d = .45) => t < t0 ? 0 : E.back(clamp01((t - t0) / d), 2.2); // 弹出缩放
+const rng = (seed = 1) => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let x = Math.imul(seed ^ seed >>> 15, 1 | seed); x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x; return ((x ^ x >>> 14) >>> 0) / 4294967296; };
+
+// ---------- 字体 ----------
+const FONT = {
+  cn: '"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC",sans-serif',
+  heavy: '"TitleHeavy","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif',   // 标题用：方正兰亭特黑，没有就苹方粗体／微软雅黑粗体
+  mono: '"SF Mono",Menlo,Consolas,"Noto Sans Mono",monospace',
+  song: '"Songti SC","STSong","SimSun","Noto Serif CJK SC",serif',
+  kai: '"Kaiti SC","STKaiti","KaiTi","Noto Serif CJK SC",serif',
+};
+
+// ---------- 画布：WebGL 画 3D，2D 画布叠字，录的是叠完的那张 ----------
+const RATIOS = { '16:9': [1920, 1080], '4:3': [1440, 1080], '9:16': [1080, 1920], '1:1': [1080, 1080] };
+const out = document.getElementById('out');
+const g = out.getContext('2d');
+let W = 1920, H = 1080, U = 1;
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+let camera = new THREE.PerspectiveCamera(32, 16 / 9, .1, 500);
+function fit() {
+  const ar = W / H, vw = innerWidth, vh = innerHeight;
+  const w = Math.min(vw, vh * ar), h = w / ar;
+  out.style.width = w + 'px'; out.style.height = h + 'px';
+}
+addEventListener('resize', fit);
+
+// ---------- 中文字：贴图、平面、立体字 ----------
+function textTexture(text, o = {}) {
+  const size = o.size || 160, pad = (o.pad ?? .25) * size;
+  const font = `${o.weight || 700} ${size}px ${o.font || FONT.heavy}`;
+  const c = document.createElement('canvas'), x = c.getContext('2d');
+  x.font = font;
+  const lines = String(text).split('\n');
+  const w = Math.max(...lines.map(l => x.measureText(l).width)), lh = size * (o.lineHeight || 1.2);
+  c.width = Math.ceil(w + pad * 2); c.height = Math.ceil(lh * lines.length + pad * 2);
+  x.font = font; x.textBaseline = 'middle'; x.textAlign = 'center';
+  if (o.bg) { x.fillStyle = o.bg; x.beginPath(); x.roundRect(0, 0, c.width, c.height, (o.radius ?? .2) * size); x.fill(); }
+  lines.forEach((l, i) => {
+    const y = pad + lh * (i + .5);
+    if (o.stroke) { x.lineJoin = 'round'; x.lineWidth = o.strokeWidth || size * .12; x.strokeStyle = o.stroke; x.strokeText(l, c.width / 2, y); }
+    if (o.glow) { x.shadowColor = o.glow; x.shadowBlur = size * (o.glowSize || .35); }
+    x.fillStyle = o.color || '#222'; x.fillText(l, c.width / 2, y); x.shadowBlur = 0;
+  });
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 8;
+  return { map, aspect: c.width / c.height, canvas: c };
+}
+// 立在场景里的中文字（招牌、标签）：高 h 米
+function textPlane(text, h = 1, o = {}) {
+  const { map, aspect } = textTexture(text, o);
+  return new THREE.Mesh(new THREE.PlaneGeometry(aspect * h, h),
+    new THREE.MeshBasicMaterial({ map, transparent: true, alphaTest: .02, side: THREE.DoubleSide, toneMapped: false }));
+}
+// 有厚度的中文立体字：同一张字叠很多层，前脸 color、侧面 side
+function thickText(text, h = 1, o = {}) {
+  const depth = o.depth ?? h * .22, n = o.layers ?? 28;
+  const tex = textTexture(text, { ...o, color: '#ffffff', stroke: null, glow: null, bg: null });
+  const geo = new THREE.PlaneGeometry(tex.aspect * h, h), grp = new THREE.Group();
+  const cf = new THREE.Color(o.color || '#ffffff'), cs = new THREE.Color(o.side || '#8a8a84');
+  for (let i = 0; i < n; i++) {
+    const u = i / (n - 1);
+    const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: tex.map, alphaTest: .5, side: THREE.DoubleSide, toneMapped: false,
+      color: i === n - 1 ? cf : cs.clone().lerp(cf, u * .2) }));
+    m.position.z = -depth / 2 + depth * u; grp.add(m);
+  }
+  return grp;
+}
+// 粗一点的描边线（WebGL 普通线只有 1 像素）：给几何体描棱
+let lineMats = [];
+function edges(geo, o = {}) {
+  const lg = new LineSegmentsGeometry().fromEdgesGeometry(new THREE.EdgesGeometry(geo, o.angle ?? 25));
+  const m = new LineMaterial({ color: o.color || '#2A2A2A', linewidth: (o.width ?? 2.2) * U, transparent: (o.opacity ?? 1) < 1, opacity: o.opacity ?? 1 });
+  m.resolution.set(W, H); m.userData.w = o.width ?? 2.2; lineMats.push(m);
+  return new LineSegments2(lg, m);
+}
+
+// ---------- 屏幕上的字：字幕、标注、大字、段标签、取景框 ----------
+let theme = {}, captions = [], labels = [], texts = [], tags = [];
+const tmpV = new THREE.Vector3();
+// 字幕去标点（three.js、1.5 这种字母数字中间的点保留）
+const stripPunct = s => s.replace(/[，。、；：！？“”‘’（）《》…—]/g, ' ').replace(/(?<![A-Za-z0-9])[.,;:!?"'()]|[.,;:!?"'()](?![A-Za-z0-9])/g, ' ').replace(/\s+/g, ' ').trim();
+function outlined(text, x, y, size, fill, stroke, sw = .16) {
+  if (stroke) { g.lineJoin = 'round'; g.lineWidth = size * sw; g.strokeStyle = stroke; g.strokeText(text, x, y); }
+  g.fillStyle = fill; g.fillText(text, x, y);
+}
+function drawCaption(t) {
+  const c = captions.find(c => t >= c[0] && t < c[1]); if (!c) return;
+  const o = Math.min(clamp01((t - c[0]) / .08), clamp01((c[1] - t) / .08));
+  const text = theme.capPunct ? c[2] : stripPunct(c[2]);
+  const size = (theme.capSize || 58) * U;
+  g.font = `${theme.capWeight || 600} ${size}px ${theme.capFont || FONT.cn}`;
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.globalAlpha = o;
+  let lines = [text];
+  const tw = g.measureText(text).width, maxW = W * .84;
+  if (tw > maxW) { const n = Math.ceil(tw / maxW), per = Math.ceil(text.length / n); lines = []; for (let i = 0; i < text.length; i += per) lines.push(text.slice(i, i + per)); }
+  const lh = size * 1.28, y0 = H * (theme.capY || .9) - (lines.length - 1) * lh;
+  lines.forEach((l, i) => outlined(l, W / 2, y0 + i * lh, size, theme.capColor || '#fff', theme.capStroke === undefined ? 'rgba(0,0,0,.6)' : theme.capStroke));
+  g.globalAlpha = 1;
+}
+function drawLabels(t) {
+  for (const L of labels) {
+    const o = win(t, L.t0, L.t1, .25, .25); if (o <= 0) continue;
+    const at = typeof L.at === 'function' ? L.at(t) : L.at.isObject3D ? L.at.getWorldPosition(tmpV) : L.at;
+    const p = tmpV.copy(at).project(camera); if (p.z > 1) continue;
+    const x = (p.x * .5 + .5) * W, y = (-p.y * .5 + .5) * H, k = r(t, L.t0, .4), s = Math.sign(L.dx || 1);
+    // 字别跑出画面：上边留 90、下边让开字幕区、左右留 80（像素按 1080 高算）
+    const mX = 80 * U, ex = x + L.dx * U * k, ey = Math.min(H - 230 * U, Math.max(95 * U, y + L.dy * U * k));
+    g.font = `${L.weight} ${L.size * U}px ${L.font}`;
+    const tw = g.measureText(L.text).width + 34 * U;
+    const exC = s > 0 ? Math.min(ex, W - mX - tw) : Math.max(ex, mX + tw);
+    g.globalAlpha = o; g.strokeStyle = L.line; g.fillStyle = L.line; g.lineWidth = 2.4 * U;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(exC, ey); g.lineTo(exC + s * 22 * U * k, ey); g.stroke();
+    g.beginPath(); g.arc(x, y, 5.5 * U, 0, Math.PI * 2); g.fill();
+    g.globalAlpha = o * k; g.textBaseline = 'middle'; g.textAlign = s > 0 ? 'left' : 'right';
+    const tx = exC + s * 34 * U;
+    g.font = `${L.weight} ${L.size * U}px ${L.font}`;
+    outlined(L.text, tx, ey - (L.sub ? L.size * U * .32 : 0), L.size * U, L.color, L.stroke, .18);
+    if (L.sub) { const ss = Math.max(30, L.size * .62) * U; g.font = `500 ${ss}px ${FONT.cn}`; outlined(L.sub, tx, ey + L.size * U * .6, ss, L.subColor, L.stroke, .18); }
+    g.globalAlpha = 1;
+  }
+}
+function drawTexts(t) {
+  for (const T of texts) {
+    const o = win(t, T.t0, T.t1, .35, .3); if (o <= 0) continue;
+    const k = r(t, T.t0, .5), d = (1 - k) * 40 * U;
+    const dx = T.from === 'left' ? -d : T.from === 'right' ? d : 0, dy = T.from === 'up' ? -d : T.from === 'down' ? d : 0;
+    g.globalAlpha = o; g.textAlign = T.align; g.textBaseline = 'middle';
+    String(T.text).split('\n').forEach((l, i) => {
+      g.font = `${T.weight} ${T.size * U}px ${T.font}`;
+      outlined(l, T.x * W + dx, T.y * H + dy + i * T.size * U * 1.25, T.size * U, T.color, T.stroke, .14);
+    });
+    g.globalAlpha = 1;
+  }
+}
+function drawTags(t) {
+  for (const T of tags) {
+    const a = r(t, T.t0, .55), b = 1 - r(t, T.t1, .45); const o = Math.min(a, b); if (o <= 0) continue;
+    const dx = (1 - a) * -60 * U + (1 - b) * -40 * U;
+    g.globalAlpha = o; g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+    g.font = `500 ${28 * U}px ${FONT.mono}`;
+    outlined(`PART ${T.no}`, 115 * U + dx, 131 * U, 28 * U, theme.ink2 || '#6B6B65', theme.bg || null, .4);
+    g.font = `800 ${74 * U}px ${FONT.heavy}`;
+    outlined(T.title, 112 * U + dx, 212 * U, 74 * U, theme.ink || '#222', theme.bg || null, .28);
+    g.globalAlpha = 1;
+  }
+}
+function drawCorners() {
+  if (!theme.corners) return;
+  const i = 55 * U, len = 60 * U; g.strokeStyle = theme.ink || '#222'; g.lineWidth = 2.5 * U;
+  for (const [x, y, sx, sy] of [[i, i, 1, 1], [W - i, i, -1, 1], [i, H - i, 1, -1], [W - i, H - i, -1, -1]]) {
+    g.beginPath(); g.moveTo(x, y + sy * len); g.lineTo(x, y); g.lineTo(x + sx * len, y); g.stroke();
+  }
+}
+
+// ---------- 声音：音效全用代码合成，不用文件 ----------
+const AC = window.AudioContext || window.webkitAudioContext;
+let ac = null, master = null, bus = null, recDest = null, noise = null;
+function audio() {
+  if (ac) return ac;
+  ac = new AC();
+  master = ac.createGain(); master.gain.value = .9; master.connect(ac.destination);
+  bus = ac.createGain(); bus.gain.value = .7; bus.connect(master);
+  if (ac.createMediaStreamDestination) { recDest = ac.createMediaStreamDestination(); master.connect(recDest); }
+  noise = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  const d = noise.getChannelData(0), R = rng(7); for (let i = 0; i < d.length; i++) d[i] = R() * 2 - 1;
+  return ac;
+}
+const env = (p, t, a, peak, d) => { p.setValueAtTime(.0001, t); p.exponentialRampToValueAtTime(Math.max(.0002, peak), t + a); p.exponentialRampToValueAtTime(.0001, t + a + d); };
+const osc = (type, f, t, dur) => { const o = ac.createOscillator(); o.type = type; o.frequency.setValueAtTime(f, t); o.start(t); o.stop(t + dur); return o; };
+const nsrc = (t, dur) => { const s = ac.createBufferSource(); s.buffer = noise; s.loop = true; s.start(t, Math.random() * .5); s.stop(t + dur); return s; };
+const SFX = {
+  pop(v = 1) { const t = ac.currentTime, o = osc('sine', 760, t, .3), gn = ac.createGain(); o.frequency.exponentialRampToValueAtTime(190, t + .12); env(gn.gain, t, .004, .55 * v, .17); o.connect(gn).connect(bus); },
+  tick(v = 1) { const t = ac.currentTime, o = osc('triangle', 2300, t, .08), gn = ac.createGain(); env(gn.gain, t, .002, .22 * v, .045); o.connect(gn).connect(bus); },
+  ding(v = 1) { const t = ac.currentTime; [[1046, .3], [2886, .1], [5650, .04]].forEach(([f, a]) => { const o = osc('sine', f, t, 1.8), gn = ac.createGain(); env(gn.gain, t, .005, a * v, 1.5); o.connect(gn).connect(bus); }); },
+  thud(v = 1) { const t = ac.currentTime, o = osc('sine', 120, t, .4), gn = ac.createGain(); o.frequency.exponentialRampToValueAtTime(42, t + .22); env(gn.gain, t, .005, .75 * v, .3); o.connect(gn).connect(bus);
+    const n = nsrc(t, .2), f = ac.createBiquadFilter(), g2 = ac.createGain(); f.type = 'lowpass'; f.frequency.value = 320; env(g2.gain, t, .002, .35 * v, .12); n.connect(f).connect(g2).connect(bus); },
+  whoosh(v = 1, dur = .5) { const t = ac.currentTime, n = nsrc(t, dur + .05), f = ac.createBiquadFilter(), gn = ac.createGain(); f.type = 'bandpass'; f.Q.value = 1.1;
+    f.frequency.setValueAtTime(260, t); f.frequency.exponentialRampToValueAtTime(2600, t + dur * .55); f.frequency.exponentialRampToValueAtTime(600, t + dur);
+    env(gn.gain, t, dur * .45, .32 * v, dur * .55); n.connect(f).connect(gn).connect(bus); },
+  rise(v = 1, dur = 1) { const t = ac.currentTime, o = osc('sawtooth', 160, t, dur + .05), n = nsrc(t, dur + .05), f = ac.createBiquadFilter(), gn = ac.createGain();
+    o.frequency.exponentialRampToValueAtTime(720, t + dur); f.type = 'lowpass'; f.frequency.setValueAtTime(400, t); f.frequency.exponentialRampToValueAtTime(5200, t + dur);
+    gn.gain.setValueAtTime(.0001, t); gn.gain.exponentialRampToValueAtTime(.16 * v, t + dur); gn.gain.exponentialRampToValueAtTime(.0001, t + dur + .05);
+    o.connect(f); n.connect(f); f.connect(gn).connect(bus); },
+  click(v = 1) { const t = ac.currentTime, n = nsrc(t, .03), f = ac.createBiquadFilter(), gn = ac.createGain(); f.type = 'highpass'; f.frequency.value = 2500; env(gn.gain, t, .001, .3 * v, .02); n.connect(f).connect(gn).connect(bus); },
+};
+let cues = [];
+function fireCues(a, b) { if (!ac) return; for (const c of cues) if (c.t > a && c.t <= b) { try { SFX[c.name]?.(c.v ?? 1, c.dur); } catch (e) { console.warn(e); } } }
+
+// ---------- 时间、播放、配音 ----------
+let customRender = null;   // 风格要后期（发光、水墨）时，用 k.setRender(t => composer.render()) 换掉默认渲染
+let DUR = 10, FPS = 30, playing = false, startPerf = 0, pausedAt = 0, lastT = 0, update = null, recorder = null;
+let voiceEl = null, voiceNode = null;
+const now = () => performance.now() / 1000;
+const filmT = () => voiceEl && playing && !AUTO ? voiceEl.currentTime : playing ? now() - startPerf : pausedAt;
+function play() {
+  if (playing) return;
+  if (pausedAt >= DUR - .01) seek(0);
+  audio(); ac.resume?.();
+  startPerf = now() - pausedAt; playing = true;
+  if (voiceEl && !AUTO) { voiceEl.currentTime = pausedAt; voiceEl.play(); }
+}
+function pause() { if (!playing) return; pausedAt = Math.min(filmT(), DUR); playing = false; voiceEl?.pause(); }
+function seek(t) { t = Math.max(0, Math.min(DUR, t)); pausedAt = t; startPerf = now() - t; lastT = t; if (voiceEl) voiceEl.currentTime = t; }
+function loadVoice(url) {
+  voiceEl = new Audio(url); voiceEl.preload = 'auto';
+  voiceEl.addEventListener('loadedmetadata', () => { DUR = Math.max(DUR, voiceEl.duration); });
+  audio(); voiceNode = ac.createMediaElementSource?.(voiceEl); voiceNode?.connect(master);
+  bus.gain.value = .45;   // 有配音时音效让一让
+}
+
+function renderAt(t) {
+  if (update) update(t);
+  if (customRender) customRender(t); else renderer.render(scene, camera);
+  g.globalAlpha = 1; g.clearRect(0, 0, W, H);
+  g.drawImage(renderer.domElement, 0, 0, W, H);
+  drawCorners(); drawTags(t); drawLabels(t); drawTexts(t); drawCaption(t);
+}
+const ui = { play: document.getElementById('bPlay'), seek: document.getElementById('seek'), tm: document.getElementById('tm') };
+let dragging = false;
+function loop() {
+  let t = Math.min(filmT(), DUR);
+  if (playing && t > lastT && t - lastT < .5) fireCues(lastT, t);
+  lastT = t;
+  renderAt(t);
+  ui.play.textContent = playing ? '暂停' : '播放';
+  if (!dragging) ui.seek.value = String(Math.round(t / DUR * 1000));
+  ui.tm.textContent = t.toFixed(1) + ' / ' + DUR.toFixed(1) + 's';
+  if (playing && t >= DUR) { pause(); pausedAt = DUR; if (recorder) setTimeout(() => recorder.stop(), 400); }
+  requestAnimationFrame(loop);
+}
+
+// ---------- 录成视频（浏览器自带录制，录的就是画面＋音效＋配音） ----------
+function record() {
+  audio(); ac.resume?.();
+  const tracks = [...out.captureStream(FPS).getVideoTracks()];
+  if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const types = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mime = types.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+  if (!mime) { alert('这个浏览器不支持录制，换最新版 Chrome 试试'); return; }
+  const chunks = [], rec = new MediaRecorder(new MediaStream(tracks), { mimeType: mime, videoBitsPerSecond: 16e6 * SCALE * SCALE });
+  rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+  rec.onstop = () => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type: mime }));
+    a.download = '3D动画.' + (mime.includes('mp4') ? 'mp4' : 'webm'); a.click();
+    recorder = null; document.body.classList.remove('rec');
+  };
+  pause(); seek(0); document.body.classList.add('rec'); recorder = rec; rec.start(250);
+  setTimeout(play, 300);
+}
+
+// ---------- 入口：场景在文件最后调用 start({...}) ----------
+function parseSRT(s) {
+  const toS = x => { const m = String(x).trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/); return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] + +m[4] / 1000 : 0; };
+  const res = [];
+  for (const blk of String(s).replace(/\r/g, '').split(/\n\s*\n/)) {
+    const ls = blk.trim().split('\n'), i = ls.findIndex(l => l.includes('-->')); if (i < 0) continue;
+    const [a, b] = ls[i].split('-->'), text = ls.slice(i + 1).join(' ').trim(); if (text) res.push([toS(a), toS(b), text]);
+  }
+  return res;
+}
+async function start(film) {
+  // 先等字体到位，不然第一帧和字贴图会用错字体
+  try { await Promise.all(['800 80px TitleHeavy', `600 60px ${FONT.cn}`, `400 60px ${FONT.kai}`, `400 60px ${FONT.song}`].map(f => document.fonts.load(f, '中文'))); } catch (e) {}
+  [W, H] = RATIOS[film.ratio || '16:9'] || RATIOS['16:9'];
+  W *= SCALE; H *= SCALE; U = Math.min(W, H) / 1080;
+  out.width = W; out.height = H; renderer.setSize(W, H, false); fit();
+  FPS = film.fps || 30;
+  theme = { bg: '#202020', ink: '#222', ink2: '#6B6B65', ...(film.theme || {}) };
+  scene.background = new THREE.Color(theme.bg);
+  captions = film.srt ? parseSRT(film.srt) : (film.captions || []);
+  DUR = film.seconds || (captions.length ? captions[captions.length - 1][1] + .8 : 10);
+  camera = new THREE.PerspectiveCamera(32, W / H, .1, 500); camera.position.set(8, 6, 10); camera.lookAt(0, 0, 0);
+  for (const c of film.sfx || []) cues.push({ t: c[0], name: c[1], ...(c[2] || {}) });
+  const kit = {
+    THREE, scene, renderer, W, H, U, FONT, E, r, win, stag, pop, lerp, clamp01, rng,
+    get camera() { return camera; },
+    setCamera(c) { camera = c; },
+    setRender(fn) { customRender = fn; },                 // 自己接管渲染（比如 EffectComposer），fn(t) 里把这一帧画到 renderer 上
+    px: n => n * U,
+    beats: captions.map(c => c[0]),                       // 每句字幕（或配音每句）开始的时间
+    sfx(t, name, o = {}) { cues.push({ t, name, ...o }); },
+    label(o) { labels.push({ dx: 160, dy: -110, size: 46, weight: 700, font: FONT.cn, color: theme.ink, line: theme.ink, stroke: theme.bg, subColor: theme.ink2, ...o }); },
+    text(o) { texts.push({ x: .5, y: .45, size: 84, weight: 800, font: FONT.heavy, color: theme.ink, stroke: null, align: 'center', from: 'up', ...o }); },
+    tag(o) { tags.push(o); },
+    textTexture, textPlane, thickText, edges,
+  };
+  update = film.build(kit) || null;
+  for (const m of lineMats) { m.resolution.set(W, H); m.linewidth = m.userData.w * U; }
+  if (film.voice) loadVoice(film.voice);
+  window.__film = { duration: () => DUR, seek: t => { pause(); seek(t); renderAt(t); }, play, pause };
+  renderAt(0);
+  requestAnimationFrame(loop);
+  if (AUTO) { document.getElementById('hint').style.display = 'none'; play(); }
+}
+
+// ---------- 按钮 ----------
+const hint = document.getElementById('hint');
+hint.onclick = () => { hint.style.display = 'none'; play(); };
+document.getElementById('bPlay').onclick = () => playing ? pause() : play();
+document.getElementById('bRe').onclick = () => { seek(0); play(); };
+document.getElementById('bRec').onclick = record;
+ui.seek.oninput = () => { dragging = true; pause(); seek(+ui.seek.value / 1000 * DUR); };
+ui.seek.onchange = () => { dragging = false; };
+document.getElementById('fVoice').onchange = e => { const f = e.target.files[0]; if (f) { pause(); loadVoice(URL.createObjectURL(f)); seek(0); } };
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); hint.style.display = 'none'; playing ? pause() : play(); }
+  if (e.key === 'r' || e.key === 'R') { seek(0); play(); }
+});
+// ===================== 底座到此结束 =====================
+
+
+// ===================== 场景：一杯奶茶是怎么做出来的 =====================
+// 分段：0 泡茶 | 4 加奶 | 8 加糖 | 11 加冰 | 14 封口 | 17 结论
+start({
+  ratio: '4:3',
+  seconds: 20.5,
+  theme: { bg: '#F3E3C8', ink: '#4A2E22', ink2: '#8A6A55', capColor: '#4A2E22', capStroke: '#FBF1E1' },
+  captions: [
+    [0.3, 3.9, '茶叶泡进热水变成茶'],
+    [4.1, 7.9, '倒进牛奶变成奶茶'],
+    [8.1, 10.9, '丢两块方糖甜甜的'],
+    [11.1, 13.9, '再放几块冰凉凉的'],
+    [14.1, 16.9, '盖上盖子插好吸管'],
+    [17.1, 20.3, '一杯奶茶就是茶加奶'],
+  ],
+  sfx: [
+    [0.15, 'pop'], [0.55, 'pop', { v: .6 }], [0.95, 'pop', { v: .7 }],
+    [1.75, 'tick'], [2.0, 'tick', { v: .7 }], [2.25, 'tick', { v: .6 }],
+    [4.0, 'whoosh'], [4.3, 'pop'], [5.8, 'rise', { v: .6, dur: 1.1 }], [7.8, 'thud', { v: .5 }],
+    [8.0, 'whoosh'], [8.85, 'pop', { v: .7 }], [9.35, 'pop', { v: .6 }],
+    [11.0, 'whoosh'], [11.75, 'click'], [12.05, 'click'], [12.35, 'click'],
+    [14.0, 'whoosh'], [14.75, 'thud'], [15.95, 'click'],
+    [17.0, 'whoosh'], [17.6, 'ding'], [18.0, 'thud', { v: .35 }], [18.6, 'thud', { v: .35 }],
+  ],
+  build(k) {
+    // —— 黏土小工具 ——
+    const { THREE, scene } = k;
+    // 定格感：把时间按每秒 12 下取整，东西的动作用 stop(t)，镜头用 t
+    const stop = t => Math.floor(t * 12) / 12;
+    // 让几何体表面鼓鼓囊囊的，像手捏的（seed 换一个就是另一种手法）
+    function clay(geo, seed = 1, amount = .035) {
+      geo = geo.index ? geo.toNonIndexed() : geo.clone();
+      geo = mergeNear(geo);
+      const R = k.rng(seed), ph = Array.from({ length: 9 }, () => R() * 6.283), fr = Array.from({ length: 9 }, () => 1.5 + R() * 3.5);
+      const p = geo.attributes.position, n = new THREE.Vector3(), v = new THREE.Vector3();
+      geo.computeVertexNormals();
+      const nn = geo.attributes.normal;
+      for (let i = 0; i < p.count; i++) {
+        v.fromBufferAttribute(p, i); n.fromBufferAttribute(nn, i);
+        let d = 0; for (let j = 0; j < 3; j++) d += Math.sin(v.x * fr[j] + ph[j]) * Math.sin(v.y * fr[j + 3] + ph[j + 3]) * Math.sin(v.z * fr[j + 6] + ph[j + 6]);
+        v.addScaledVector(n, d * amount); p.setXYZ(i, v.x, v.y, v.z);
+      }
+      geo.computeVertexNormals(); return geo;
+    }
+    // 把重合的顶点并起来，鼓包时表面才不会裂开
+    function mergeNear(geo) {
+      const p = geo.attributes.position, map = new Map(), idx = [], pos = [];
+      for (let i = 0; i < p.count; i++) {
+        const key = [p.getX(i), p.getY(i), p.getZ(i)].map(x => Math.round(x * 1e4)).join(',');
+        if (!map.has(key)) { map.set(key, pos.length / 3); pos.push(p.getX(i), p.getY(i), p.getZ(i)); }
+        idx.push(map.get(key));
+      }
+      const g2 = new THREE.BufferGeometry(); g2.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g2.setIndex(idx); return g2;
+    }
+    const clayMat = color => new THREE.MeshStandardMaterial({ color, roughness: .9, metalness: 0 });
+    // 捏一个东西：几何体＋颜色，自动开阴影
+    function lump(geo, color, seed = 1, amount = .035) {
+      const m = new THREE.Mesh(clay(geo, seed, amount), clayMat(color)); m.castShadow = m.receiveShadow = true; return m;
+    }
+    // 桌面＋背景纸：一整张纸从桌面弯上去变成墙，看不到折角
+    function cyclorama(color = '#F3E3C8', width = 60) {
+      const R = 5, F = 24, A = Math.PI / 2 * R, L = F + A + 30;   // 桌面 24 米、弯角半径 5 米、墙高 30 米
+      const geo = new THREE.PlaneGeometry(width, L, 1, 120), p = geo.attributes.position;
+      for (let i = 0; i < p.count; i++) {
+        const x = p.getX(i), d = p.getY(i) + L / 2;
+        let y, z;
+        if (d <= F) { y = 0; z = 18 - d; }
+        else if (d <= F + A) { const a = (d - F) / R; z = 18 - F - R * Math.sin(a); y = R * (1 - Math.cos(a)); }
+        else { z = 18 - F - R; y = R + (d - F - A); }
+        p.setXYZ(i, x, y, z);
+      }
+      geo.computeVertexNormals();
+      const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: 1, side: THREE.DoubleSide }));
+      m.receiveShadow = true; return m;
+    }
+    scene.add(cyclorama());
+    // 灯：暖主光（带软阴影）＋冷补光＋环境光
+    const key = new THREE.DirectionalLight('#FFE2BF', 2.6); key.position.set(-6, 10, 6); key.castShadow = true;
+    key.shadow.mapSize.set(2048, 2048); key.shadow.radius = 6; key.shadow.bias = -.0004;
+    Object.assign(key.shadow.camera, { left: -10, right: 10, top: 10, bottom: -10, near: 1, far: 40 });
+    const fill = new THREE.DirectionalLight('#CFE3FF', .7); fill.position.set(8, 4, 4);
+    scene.add(key, fill, new THREE.HemisphereLight('#FFF3E0', '#C9A27E', .8));
+    // 相机：蹲在桌边往下看
+    k.camera.fov = 32; k.camera.position.set(0, 4.5, 11); k.camera.lookAt(0, 1, 0); k.camera.updateProjectionMatrix();
+    // 落地挤压：u 从 0 到 1，返回 [横向放大, 纵向压扁]
+    const squash = u => { const s = Math.sin(Math.min(1, u) * Math.PI) * .22 * (1 - u); return [1 + s, 1 - s * 1.6]; };
+
+    // —— 自己加的小工具 ——
+    const V = (x, y, z) => new THREE.Vector3(x, y, z);
+    const C = { yellow: '#F2CF8F', coral: '#EE7D63', mint: '#8FD3B8', blue: '#86BCE6', cream: '#FBF1E1', choc: '#6E4632', bean: '#3A2418' };
+    const clampAbs = (x, h) => Math.max(-h, Math.min(h, x));
+    // 圆角方块：8×8×8 的方块，把棱角推成圆的
+    function roundBox(w, h, d, rad) {
+      const geo = new THREE.BoxGeometry(w, h, d, 8, 8, 8), p = geo.attributes.position, v = new THREE.Vector3(), c = new THREE.Vector3();
+      for (let i = 0; i < p.count; i++) {
+        v.fromBufferAttribute(p, i);
+        c.set(clampAbs(v.x, w / 2 - rad), clampAbs(v.y, h / 2 - rad), clampAbs(v.z, d / 2 - rad));
+        v.sub(c); if (v.lengthSq() > 1e-9) v.setLength(rad); v.add(c);
+        p.setXYZ(i, v.x, v.y, v.z);
+      }
+      geo.computeVertexNormals(); return geo;
+    }
+    // 旋转体（杯子、奶壶）：轮廓点按 0.05 加密，分段才够鼓
+    function lathe(pts, seg = 48) {
+      const o = [];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const [a, b] = [pts[i], pts[i + 1]], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / .05));
+        for (let j = 0; j < n; j++) o.push(new THREE.Vector2(k.lerp(a[0], b[0], j / n), k.lerp(a[1], b[1], j / n)));
+      }
+      const L = pts[pts.length - 1]; o.push(new THREE.Vector2(L[0], L[1]));
+      return new THREE.LatheGeometry(o, seg);
+    }
+    // "捏出来"：从扁扁一坨鼓起来，冲过头再回来
+    function pinch(obj, T, t0, d = .5) {
+      if (T < t0) { obj.visible = false; return; }
+      const u = k.clamp01((T - t0) / d), sxz = k.lerp(1.45, 1, k.E.eo(u)), sy = k.lerp(.1, 1, k.E.back(u, 2.6));
+      obj.visible = true; obj.scale.set(sxz, sy, sxz);
+    }
+
+    // —— 杯子（珊瑚红，泥捏的，不透明）——
+    const CUP_H = 2.1, RB = .95, RT = 1.2, WALL = .12, FLOOR = .15;
+    const innerR = y => (RB - WALL) + ((RT - WALL) - (RB - WALL)) * (y - FLOOR) / (CUP_H - FLOOR);
+    const cup = new THREE.Group(); scene.add(cup);
+    cup.add(lump(lathe([[0, 0], [RB - .06, 0], [RB, .06], [RT, CUP_H], [RT - .03, CUP_H + .05], [RT - WALL + .03, CUP_H + .05], [RT - WALL, CUP_H], [RB - WALL, FLOOR + .04], [RB - WALL - .05, FLOOR], [0, FLOOR]]), C.coral, 3, .045));
+    const band = lump(new THREE.TorusGeometry(RB + (RT - RB) * .5 + .02, .07, 16, 96), C.cream, 5, .015);
+    band.rotation.x = Math.PI / 2; band.position.y = CUP_H * .5; cup.add(band);
+    // 杯里的"水"：另一种颜色的泥，按液面高度填
+    const liquid = lump(new THREE.CylinderGeometry(1, 1, .14, 48, 16), C.blue, 9, .012); cup.add(liquid);
+    const colWater = new THREE.Color(C.blue), colTea = new THREE.Color(C.choc), colMilkTea = new THREE.Color(C.choc).lerp(new THREE.Color(C.cream), .55);
+
+    // —— 小牌子：插在一坨泥上，每段换字 ——
+    const sign = new THREE.Group(); sign.position.set(2.75, 0, 1.0); sign.rotation.y = -.35; scene.add(sign);
+    const signBase = lump(new THREE.SphereGeometry(.34, 48, 32), C.yellow, 11, .03); signBase.scale.set(1, .55, 1); sign.add(signBase);
+    const stick = lump(new THREE.CylinderGeometry(.05, .06, 1.15, 48, 16), C.choc, 12, .01); stick.position.y = .62; sign.add(stick);
+    const board = new THREE.Group(); board.position.y = 1.5; sign.add(board);
+    board.add(lump(roundBox(1.6, .82, .14, .06), C.cream, 13, .025));
+    const SIGN_TXT = ['1 泡茶', '2 加奶', '3 加糖', '4 加冰', '5 封口', '奶茶好啦'];
+    const signTexts = SIGN_TXT.map((s, i) => {
+      const m = k.textPlane(s, .5, { color: i === 5 ? C.coral : '#4A2E22', size: 160, font: k.FONT.cn, weight: 800 });
+      m.position.z = .085; board.add(m); return m;
+    });
+
+    // —— 小人：大圆头＋胖身子，两颗黑豆眼 ——
+    const kid = new THREE.Group(); kid.position.set(-2.6, 0, .5); kid.rotation.y = .45; scene.add(kid);
+    const kidInner = new THREE.Group(); kid.add(kidInner);
+    const body = lump(new THREE.SphereGeometry(.5, 48, 32), C.blue, 21, .03); body.scale.set(1, 1.05, .9); body.position.y = .52; kidInner.add(body);
+    const head = lump(new THREE.SphereGeometry(.5, 48, 32), C.yellow, 22, .03); head.position.y = 1.38; kidInner.add(head);
+    for (const s of [-1, 1]) {
+      const eye = lump(new THREE.SphereGeometry(.06, 24, 16), C.bean, 23 + s, .005); eye.scale.set(1, 1.3, .7); eye.position.set(s * .16, 1.44, .46); kidInner.add(eye);
+      const cheek = lump(new THREE.SphereGeometry(.08, 24, 16), C.coral, 25 + s, .005); cheek.scale.set(1, .6, .4); cheek.position.set(s * .27, 1.3, .41); kidInner.add(cheek);
+      const arm = lump(new THREE.CapsuleGeometry(.11, .28, 8, 24), C.blue, 27 + s, .015); arm.position.set(s * .52, .62, .05); arm.rotation.z = s * .7; kidInner.add(arm);
+    }
+    const mouth = lump(new THREE.TorusGeometry(.08, .022, 12, 32, Math.PI), C.bean, 29, .003); mouth.rotation.z = Math.PI; mouth.position.set(0, 1.27, .48); kidInner.add(mouth);
+
+    // —— 第 1 段：茶叶 + 热气 ——
+    const leaves = [[-.35, .15, 1.2], [.25, -.3, 1.45], [.45, .3, 1.7]].map(([x, z, t0], i) => {
+      const m = lump(new THREE.SphereGeometry(1, 48, 32), C.mint, 31 + i, .05); m.scale.set(.26, .07, .14); scene.add(m);
+      return { m, x, z, t0 };
+    });
+    const steam = [[-.2, .1], [.25, -.15], [.05, .3]].map(([x, z], i) => {
+      const m = lump(new THREE.SphereGeometry(.14, 48, 32), C.cream, 41 + i, .02); scene.add(m); return { m, x, z, t0: 2.9 + i * .35 };
+    });
+
+    // —— 第 2 段：奶壶 + 奶柱 ——
+    const jug = new THREE.Group(); scene.add(jug);
+    jug.add(lump(lathe([[0, 0], [.4, 0], [.45, .06], [.47, .5], [.41, .92], [.33, 1.08], [.22, 1.16], [0, 1.18]]), C.blue, 51, .035));
+    const spout = lump(new THREE.CylinderGeometry(.06, .12, .4, 48, 16), C.blue, 52, .01);
+    const SPOUT_ANG = Math.PI / 2 - .5; spout.rotation.z = SPOUT_ANG; spout.position.set(-.38, .95, 0); jug.add(spout);
+    const spoutTip = V(-.38 - .2 * Math.sin(SPOUT_ANG), .95 + .2 * Math.cos(SPOUT_ANG), 0);
+    const handle = lump(new THREE.TorusGeometry(.26, .07, 16, 48, Math.PI), C.blue, 53, .01); handle.rotation.z = -Math.PI / 2; handle.position.set(.4, .6, 0); jug.add(handle);
+    const JUG_REST = V(2.0, 0, -1.3), JUG_POUR = V(1.48, 3.33, 0), JUG_TILT = 1.15;
+    const streamGeo = new THREE.CylinderGeometry(.08, .08, 1, 48, 16); streamGeo.translate(0, -.5, 0);
+    const stream = lump(streamGeo, C.cream, 54, .008); scene.add(stream);
+
+    // —— 第 3 段：方糖 ——
+    const sugars = [[-.3, .15, 8.4], [.32, -.2, 8.9]].map(([x, z, t0], i) => {
+      const m = lump(roundBox(.34, .34, .34, .06), C.cream, 61 + i, .02); scene.add(m); return { m, x, z, t0 };
+    });
+    // —— 第 4 段：冰块 ——
+    const ices = [[-.42, .12, 11.3], [.38, .2, 11.6], [0, -.4, 11.9]].map(([x, z, t0], i) => {
+      const m = lump(roundBox(.42, .42, .42, .08), C.blue, 71 + i, .025); scene.add(m); return { m, x, z, t0, ry: i * .7 + .3 };
+    });
+    // —— 第 5 段：盖子 + 吸管 ——
+    const lid = new THREE.Group(); scene.add(lid);
+    const dome = lump(new THREE.SphereGeometry(RT - .02, 48, 32, 0, Math.PI * 2, 0, Math.PI / 2), C.cream, 81, .03); dome.scale.y = .42; lid.add(dome);
+    const lidRim = lump(new THREE.TorusGeometry(RT - .02, .09, 16, 96), C.cream, 82, .01); lidRim.rotation.x = Math.PI / 2; lid.add(lidRim);
+    const straw = lump(new THREE.CylinderGeometry(.09, .09, 3.5, 48, 16), C.mint, 83, .015); scene.add(straw);
+    const STRAW_END = V(.15, 2.3, .15);
+
+    // —— 字：标注 + 结论 ——
+    const LB = { color: '#4A2E22', stroke: '#FBF1E1', line: '#6E4632', size: 50 };
+    k.label({ ...LB, text: '茶叶', at: leaves[0].m, t0: 1.35, t1: 2.5, dx: -200, dy: -60 });
+    k.label({ ...LB, text: '牛奶', at: () => jug.localToWorld(V(0, 1.2, 0)), t0: 4.5, t1: 7.6, dx: 160, dy: -80 });
+    k.label({ ...LB, text: '方糖', at: sugars[0].m, t0: 8.5, t1: 9.6, dx: -200, dy: -40 });
+    k.label({ ...LB, text: '冰块', at: ices[1].m, t0: 11.9, t1: 13.8, dx: 190, dy: -70 });
+    k.label({ ...LB, text: '盖子', at: () => lid.localToWorld(V(-.9, .25, 0)), t0: 14.9, t1: 16.9, dx: -180, dy: -60 });
+    k.label({ ...LB, text: '吸管', at: () => straw.localToWorld(V(0, 1.6, 0)), t0: 16.0, t1: 16.9, dx: 170, dy: -30 });
+    k.text({ text: '茶 ＋ 奶', t0: 17.5, t1: 21, x: .74, y: .17, size: 104, color: '#4A2E22', stroke: '#FBF1E1', from: 'right' });
+    k.text({ text: '＝ 奶茶', t0: 17.8, t1: 21, x: .74, y: .31, size: 104, color: C.coral, stroke: '#FBF1E1', from: 'right' });
+    k.text({ text: '糖和冰都是加料', t0: 18.6, t1: 21, x: .74, y: .44, size: 54, weight: 700, font: k.FONT.cn, color: '#8A6A55', stroke: '#FBF1E1', from: 'down' });
+
+    // —— 镜头：每段一个机位，换段时慢起慢停推过去，到位就停 ——
+    const SHOTS = [
+      [0, [0, 7.6, 9.4], [0, 1.3, 0]],
+      [4, [1.0, 7.0, 9.8], [.6, 1.9, 0]],
+      [8, [0, 8.4, 7.6], [0, 1.5, 0]],
+      [11, [-.5, 8.2, 7.8], [0, 1.6, 0]],
+      [14, [0, 6.4, 10], [0, 1.9, 0]],
+      [17, [1.0, 6.0, 12.5], [1.3, 1.9, 0]],
+    ];
+    const camPos = V(), camLook = V(), pa = V(), pb = V(), la = V(), lb = V();
+    // 液面高度和颜色
+    const levelAt = T => {
+      let L = 1.45;
+      L += .4 * k.r(T, 5.95, 1.0, k.E.eio);                                 // 加奶
+      for (const s of sugars) L += .015 * k.r(T, s.t0 + .45, .3);          // 方糖
+      for (const c of ices) L += .04 * k.r(T, c.t0 + .45, .3);             // 冰块
+      return L;
+    };
+    const liqCol = new THREE.Color(), tip = V();
+
+    return (t) => {
+      const T = stop(t);
+
+      // 镜头
+      let i = 0; while (i + 1 < SHOTS.length && t >= SHOTS[i + 1][0]) i++;
+      const [, P, L] = SHOTS[i], prev = SHOTS[Math.max(0, i - 1)];
+      const u = i === 0 ? 1 : k.r(t, SHOTS[i][0], 1.0, k.E.eio);
+      camPos.lerpVectors(pa.fromArray(prev[1]), pb.fromArray(P), u);
+      camLook.lerpVectors(la.fromArray(prev[2]), lb.fromArray(L), u);
+      k.camera.position.copy(camPos); k.camera.lookAt(camLook);
+
+      // 杯子捏出来；液面
+      pinch(cup, T, .15, .55);
+      const level = levelAt(T);
+      liquid.position.y = level - .07;
+      const lr = innerR(level) - .02; liquid.scale.set(lr, 1, lr);
+      liqCol.copy(colWater).lerp(colTea, k.r(T, 2.3, 1.0, k.E.eio)).lerp(colMilkTea, k.r(T, 5.95, 1.0, k.E.eio));
+      liquid.material.color.copy(liqCol);
+
+      // 牌子：捏出来；换段时横向一扁、换字、再鼓回来
+      pinch(sign, T, .55, .5);
+      let si = 0, flip = 1;
+      for (let j = 1; j < 6; j++) {
+        const b = SHOTS[j][0], fu = k.clamp01((T - b) / .4);
+        if (T >= b) { si = fu >= .5 ? j : j - 1; flip = Math.abs(Math.cos(Math.PI * fu)); }
+      }
+      board.scale.x = Math.max(.02, flip);
+      signTexts.forEach((m, j) => m.visible = j === si);
+
+      // 小人：捏出来；结论时开心地跳两下
+      pinch(kid, T, .95, .5);
+      let hy = 0, ksx = 1, ksy = 1;
+      for (const h0 of [17.5, 18.1]) {
+        const hu = (T - h0) / .5;
+        if (hu > 0 && hu < 1) hy = Math.sin(hu * Math.PI) * .55;
+        if (hu >= 1 && hu < 1.6) { [ksx, ksy] = squash((hu - 1) / .6); }
+      }
+      kidInner.position.y = hy; kidInner.scale.set(ksx, ksy, ksx);
+
+      // 茶叶：落进杯里、漂一下、沉下去
+      for (const [j, l] of leaves.entries()) {
+        const fu = k.r(T, l.t0, .55, k.E.ei), su = k.r(T, l.t0 + .85, .5, k.E.ei);
+        l.m.visible = T >= l.t0 && su < 1;
+        l.m.position.set(l.x, k.lerp(4.6, level + .03, fu) - .45 * su, l.z);
+        l.m.rotation.set(.3 * (1 - fu), (1 - fu) * 4 + j, .4 * (1 - fu));
+      }
+      // 热气：一颗颗冒上去，越飘越小
+      for (const s of steam) {
+        const su = (T - s.t0) / 1.1;
+        s.m.visible = su > 0 && su < 1;
+        s.m.position.set(s.x + .12 * Math.sin(su * 5), level + .1 + su * 1.7, s.z);
+        s.m.scale.setScalar(Math.max(.01, k.pop(T, s.t0, .3) * (1 - su * .85)));
+      }
+
+      // 奶壶：捏出来 → 举起 → 倾倒 → 放回 → 收走
+      pinch(jug, T, 4.3, .5);
+      if (T > 4.3 && T < 8.4) {
+        const lift = k.r(T, 4.85, .45, k.E.eio) * (1 - k.r(T, 7.35, .45, k.E.eio));
+        const tilt = k.r(T, 5.3, .5, k.E.eio) * (1 - k.r(T, 6.95, .4, k.E.eio));
+        jug.position.lerpVectors(JUG_REST, JUG_POUR, lift);
+        jug.rotation.z = JUG_TILT * tilt;
+        const gone = k.r(T, 8.0, .35, k.E.ei);
+        if (gone > 0) jug.scale.set(k.lerp(1, 1.45, gone), Math.max(.02, 1 - gone), k.lerp(1, 1.45, gone));
+        jug.visible = gone < 1;
+      } else if (T >= 8.4) jug.visible = false;
+      jug.updateMatrixWorld(true);
+      tip.copy(spoutTip); jug.localToWorld(tip);
+      const sGrow = k.r(T, 5.8, .25, k.E.ei), sCut = k.r(T, 6.9, .25, k.E.ei);
+      const sTop = k.lerp(tip.y, level, sCut), sBot = k.lerp(tip.y, level, sGrow);
+      stream.visible = sGrow > 0 && sCut < 1 && sTop - sBot > .02;
+      stream.position.set(tip.x, sTop, tip.z); stream.scale.set(1, Math.max(.01, sTop - sBot), 1);
+
+      // 方糖：从上面掉进去，沉下去就看不见了
+      for (const [j, s] of sugars.entries()) {
+        const fu = k.r(T, s.t0, .45, k.E.ei), su = k.r(T, s.t0 + .45, .4, k.E.eo);
+        s.m.visible = T >= s.t0 && su < 1;
+        s.m.position.set(s.x, k.lerp(4.8, level + .1, fu) - .5 * su, s.z);
+        s.m.rotation.set((1 - fu) * 2 + j, (1 - fu) * 3, .2);
+      }
+      // 冰块：掉下来，浮在面上晃两下
+      for (const c of ices) {
+        const fu = k.r(T, c.t0, .45, k.E.ei), bu = T - c.t0 - .45;
+        c.m.visible = T >= c.t0;
+        const bob = bu > 0 ? -.12 * Math.exp(-bu * 4) * Math.cos(bu * 14) : 0;
+        c.m.position.set(c.x, k.lerp(4.8, level + .03, fu) + bob, c.z);
+        c.m.rotation.set(.15 + (1 - fu) * 1.5, c.ry + (1 - fu) * 2, .1);
+      }
+
+      // 盖子：掉下来，压扁一下再弹回
+      lid.visible = T >= 14.3;
+      const lu = k.r(T, 14.3, .45, k.E.ei);
+      lid.position.set(0, k.lerp(4.6, CUP_H + .02, lu), 0);
+      const [lsx, lsy] = T >= 14.75 ? squash(k.clamp01((T - 14.75) / .45)) : [1, 1];
+      lid.scale.set(lsx, lsy, lsx);
+      // 吸管：从上面插下去
+      straw.visible = T >= 15.5;
+      const wu = k.r(T, 15.5, .45, k.E.eo);
+      straw.position.set(STRAW_END.x, STRAW_END.y + (1 - wu) * 3.2, STRAW_END.z);
+      straw.rotation.set(.1, 0, -.15);
+    };
+  },
+});
+</script>
+</body>
+</html>

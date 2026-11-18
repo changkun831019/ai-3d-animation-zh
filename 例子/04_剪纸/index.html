@@ -1,0 +1,732 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>年兽的故事 · 剪纸</title>
+<!-- three.js 从国内镜像加载；在国外打不开的话，把两处 registry.npmmirror.com/three/0.180.0/files 换成 cdn.jsdelivr.net/npm/three@0.180.0 -->
+<script type="importmap">
+{"imports":{
+  "three":"https://registry.npmmirror.com/three/0.180.0/files/build/three.module.min.js",
+  "three/addons/":"https://registry.npmmirror.com/three/0.180.0/files/examples/jsm/"
+}}
+</script>
+<style>
+@font-face{font-family:"TitleHeavy";src:local("FZLTTHK--GBK1-0"),local("Lantinghei SC Heavy"),local("PingFangSC-Semibold"),local("MicrosoftYaHei-Bold"),local("Microsoft YaHei Bold"),local("NotoSansCJKsc-Black"),local("SourceHanSansSC-Heavy");font-weight:100 900}
+html,body{margin:0;height:100%;background:#0d0d0d;overflow:hidden}
+#out{position:absolute;inset:0;margin:auto;max-width:100vw;max-height:100vh;display:block}
+#hint{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;color:#fff;font:600 26px/1.5 "PingFang SC","Microsoft YaHei",sans-serif;background:rgba(0,0,0,.45);cursor:pointer;text-align:center}
+#hint small{font-weight:400;font-size:16px;opacity:.85}
+#bar{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);display:flex;gap:8px;align-items:center;padding:8px 10px;border-radius:12px;background:rgba(20,20,20,.75);color:#eee;font:14px "PingFang SC","Microsoft YaHei",sans-serif;opacity:0;transition:opacity .25s;white-space:nowrap}
+body:hover #bar{opacity:1}
+#bar button,#bar label{font:inherit;color:#111;background:#f2f2f2;border:0;border-radius:8px;padding:6px 12px;cursor:pointer}
+#bar input[type=range]{width:240px}
+#bar input[type=file]{display:none}
+body.rec #bar,body.auto #bar,body.auto #hint{display:none}
+</style>
+</head>
+<body>
+<canvas id="out"></canvas>
+<div id="hint">点一下开始播放<small>空格：暂停／继续　R：重播　鼠标移到底部：进度条、配音、录成视频</small></div>
+<div id="bar">
+  <button id="bPlay">暂停</button><button id="bRe">重播</button>
+  <input id="seek" type="range" min="0" max="1000" value="0"><span id="tm">0.0s</span>
+  <label>配音<input id="fVoice" type="file" accept="audio/*"></label>
+  <button id="bRec">录成视频</button>
+</div>
+<script>
+// 加载失败时在页面上说一声（多半是网络没取到 three.js）
+setTimeout(function () { if (!window.__film) { var h = document.getElementById('hint'); h.style.display = 'flex'; h.innerHTML = '画面没加载出来<small>多半是 three.js 没下载下来：检查网络，或按网页开头的注释换一个地址</small>'; } }, 12000);
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
+import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+
+// ===================== 底座：不正常老师 · 中文 3D 讲解动画 v0.2（MIT）=====================
+// 管：画面尺寸、时间、中文字幕和标注、音效、配音对时间、录成视频。别改这一段，场景写在文件最后的 start({...}) 里。
+// 规矩：每一帧的样子只由时间 t 决定（不要在每帧里累加），这样拖到哪一秒都对，录视频也不出错。
+
+const Q = new URLSearchParams(location.search);
+const AUTO = Q.has('auto');                 // ?auto=1：打开就播（录制工具用）
+const SCALE = +(Q.get('scale') || 1);       // ?scale=2：按两倍分辨率出（1080p → 4K）
+if (AUTO) document.body.classList.add('auto');
+
+// ---------- 曲线：别用匀速 ----------
+const clamp01 = x => x < 0 ? 0 : x > 1 ? 1 : x;
+const lerp = (a, b, u) => a + (b - a) * u;
+const E = {
+  lin: x => x,
+  eo: x => 1 - Math.pow(1 - x, 3),                       // 快出慢停：东西到位
+  eo5: x => 1 - Math.pow(1 - x, 5),
+  ei: x => x * x * x,                                      // 慢起快走：离场
+  eio: x => x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2,   // 镜头：慢起慢停
+  back: (x, s = 1.7) => 1 + (s + 1) * Math.pow(x - 1, 3) + s * Math.pow(x - 1, 2),  // 冲过头一点再回来
+  spring: (x, k = 7, z = .32) => x <= 0 ? 0 : x >= 3 ? 1 : 1 - Math.exp(-z * k * x) * Math.cos(k * Math.sqrt(1 - z * z) * x),
+};
+const r = (t, t0, d, e = E.eo) => e(clamp01((t - t0) / d));                       // 从 t0 起 d 秒走完：0→1
+const win = (t, a, b, fi = .3, fo = .3) => Math.min(clamp01((t - a) / fi), clamp01((b - t) / fo));  // a 到 b 之间可见
+const stag = (t, t0, i, step, d, e = E.eo) => r(t, t0 + i * step, d, e);        // 一排东西依次出场
+const pop = (t, t0, d = .45) => t < t0 ? 0 : E.back(clamp01((t - t0) / d), 2.2); // 弹出缩放
+const rng = (seed = 1) => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let x = Math.imul(seed ^ seed >>> 15, 1 | seed); x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x; return ((x ^ x >>> 14) >>> 0) / 4294967296; };
+
+// ---------- 字体 ----------
+const FONT = {
+  cn: '"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC",sans-serif',
+  heavy: '"TitleHeavy","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif',   // 标题用：方正兰亭特黑，没有就苹方粗体／微软雅黑粗体
+  mono: '"SF Mono",Menlo,Consolas,"Noto Sans Mono",monospace',
+  song: '"Songti SC","STSong","SimSun","Noto Serif CJK SC",serif',
+  kai: '"Kaiti SC","STKaiti","KaiTi","Noto Serif CJK SC",serif',
+};
+
+// ---------- 画布：WebGL 画 3D，2D 画布叠字，录的是叠完的那张 ----------
+const RATIOS = { '16:9': [1920, 1080], '4:3': [1440, 1080], '9:16': [1080, 1920], '1:1': [1080, 1080] };
+const out = document.getElementById('out');
+const g = out.getContext('2d');
+let W = 1920, H = 1080, U = 1;
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+let camera = new THREE.PerspectiveCamera(32, 16 / 9, .1, 500);
+function fit() {
+  const ar = W / H, vw = innerWidth, vh = innerHeight;
+  const w = Math.min(vw, vh * ar), h = w / ar;
+  out.style.width = w + 'px'; out.style.height = h + 'px';
+}
+addEventListener('resize', fit);
+
+// ---------- 中文字：贴图、平面、立体字 ----------
+function textTexture(text, o = {}) {
+  const size = o.size || 160, pad = (o.pad ?? .25) * size;
+  const font = `${o.weight || 700} ${size}px ${o.font || FONT.heavy}`;
+  const c = document.createElement('canvas'), x = c.getContext('2d');
+  x.font = font;
+  const lines = String(text).split('\n');
+  const w = Math.max(...lines.map(l => x.measureText(l).width)), lh = size * (o.lineHeight || 1.2);
+  c.width = Math.ceil(w + pad * 2); c.height = Math.ceil(lh * lines.length + pad * 2);
+  x.font = font; x.textBaseline = 'middle'; x.textAlign = 'center';
+  if (o.bg) { x.fillStyle = o.bg; x.beginPath(); x.roundRect(0, 0, c.width, c.height, (o.radius ?? .2) * size); x.fill(); }
+  lines.forEach((l, i) => {
+    const y = pad + lh * (i + .5);
+    if (o.stroke) { x.lineJoin = 'round'; x.lineWidth = o.strokeWidth || size * .12; x.strokeStyle = o.stroke; x.strokeText(l, c.width / 2, y); }
+    if (o.glow) { x.shadowColor = o.glow; x.shadowBlur = size * (o.glowSize || .35); }
+    x.fillStyle = o.color || '#222'; x.fillText(l, c.width / 2, y); x.shadowBlur = 0;
+  });
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 8;
+  return { map, aspect: c.width / c.height, canvas: c };
+}
+// 立在场景里的中文字（招牌、标签）：高 h 米
+function textPlane(text, h = 1, o = {}) {
+  const { map, aspect } = textTexture(text, o);
+  return new THREE.Mesh(new THREE.PlaneGeometry(aspect * h, h),
+    new THREE.MeshBasicMaterial({ map, transparent: true, alphaTest: .02, side: THREE.DoubleSide, toneMapped: false }));
+}
+// 有厚度的中文立体字：同一张字叠很多层，前脸 color、侧面 side
+function thickText(text, h = 1, o = {}) {
+  const depth = o.depth ?? h * .22, n = o.layers ?? 28;
+  const tex = textTexture(text, { ...o, color: '#ffffff', stroke: null, glow: null, bg: null });
+  const geo = new THREE.PlaneGeometry(tex.aspect * h, h), grp = new THREE.Group();
+  const cf = new THREE.Color(o.color || '#ffffff'), cs = new THREE.Color(o.side || '#8a8a84');
+  for (let i = 0; i < n; i++) {
+    const u = i / (n - 1);
+    const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: tex.map, alphaTest: .5, side: THREE.DoubleSide, toneMapped: false,
+      color: i === n - 1 ? cf : cs.clone().lerp(cf, u * .2) }));
+    m.position.z = -depth / 2 + depth * u; grp.add(m);
+  }
+  return grp;
+}
+// 粗一点的描边线（WebGL 普通线只有 1 像素）：给几何体描棱
+let lineMats = [];
+function edges(geo, o = {}) {
+  const lg = new LineSegmentsGeometry().fromEdgesGeometry(new THREE.EdgesGeometry(geo, o.angle ?? 25));
+  const m = new LineMaterial({ color: o.color || '#2A2A2A', linewidth: (o.width ?? 2.2) * U, transparent: (o.opacity ?? 1) < 1, opacity: o.opacity ?? 1 });
+  m.resolution.set(W, H); m.userData.w = o.width ?? 2.2; lineMats.push(m);
+  return new LineSegments2(lg, m);
+}
+
+// ---------- 屏幕上的字：字幕、标注、大字、段标签、取景框 ----------
+let theme = {}, captions = [], labels = [], texts = [], tags = [];
+const tmpV = new THREE.Vector3();
+// 字幕去标点（three.js、1.5 这种字母数字中间的点保留）
+const stripPunct = s => s.replace(/[，。、；：！？“”‘’（）《》…—]/g, ' ').replace(/(?<![A-Za-z0-9])[.,;:!?"'()]|[.,;:!?"'()](?![A-Za-z0-9])/g, ' ').replace(/\s+/g, ' ').trim();
+function outlined(text, x, y, size, fill, stroke, sw = .16) {
+  if (stroke) { g.lineJoin = 'round'; g.lineWidth = size * sw; g.strokeStyle = stroke; g.strokeText(text, x, y); }
+  g.fillStyle = fill; g.fillText(text, x, y);
+}
+function drawCaption(t) {
+  const c = captions.find(c => t >= c[0] && t < c[1]); if (!c) return;
+  const o = Math.min(clamp01((t - c[0]) / .08), clamp01((c[1] - t) / .08));
+  const text = theme.capPunct ? c[2] : stripPunct(c[2]);
+  const size = (theme.capSize || 58) * U;
+  g.font = `${theme.capWeight || 600} ${size}px ${theme.capFont || FONT.cn}`;
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.globalAlpha = o;
+  let lines = [text];
+  const tw = g.measureText(text).width, maxW = W * .84;
+  if (tw > maxW) { const n = Math.ceil(tw / maxW), per = Math.ceil(text.length / n); lines = []; for (let i = 0; i < text.length; i += per) lines.push(text.slice(i, i + per)); }
+  const lh = size * 1.28, y0 = H * (theme.capY || .9) - (lines.length - 1) * lh;
+  lines.forEach((l, i) => outlined(l, W / 2, y0 + i * lh, size, theme.capColor || '#fff', theme.capStroke === undefined ? 'rgba(0,0,0,.6)' : theme.capStroke));
+  g.globalAlpha = 1;
+}
+function drawLabels(t) {
+  for (const L of labels) {
+    const o = win(t, L.t0, L.t1, .25, .25); if (o <= 0) continue;
+    const at = typeof L.at === 'function' ? L.at(t) : L.at.isObject3D ? L.at.getWorldPosition(tmpV) : L.at;
+    const p = tmpV.copy(at).project(camera); if (p.z > 1) continue;
+    const x = (p.x * .5 + .5) * W, y = (-p.y * .5 + .5) * H, k = r(t, L.t0, .4), s = Math.sign(L.dx || 1);
+    // 字别跑出画面：上边留 90、下边让开字幕区、左右留 80（像素按 1080 高算）
+    const mX = 80 * U, ex = x + L.dx * U * k, ey = Math.min(H - 230 * U, Math.max(95 * U, y + L.dy * U * k));
+    g.font = `${L.weight} ${L.size * U}px ${L.font}`;
+    const tw = g.measureText(L.text).width + 34 * U;
+    const exC = s > 0 ? Math.min(ex, W - mX - tw) : Math.max(ex, mX + tw);
+    g.globalAlpha = o; g.strokeStyle = L.line; g.fillStyle = L.line; g.lineWidth = 2.4 * U;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(exC, ey); g.lineTo(exC + s * 22 * U * k, ey); g.stroke();
+    g.beginPath(); g.arc(x, y, 5.5 * U, 0, Math.PI * 2); g.fill();
+    g.globalAlpha = o * k; g.textBaseline = 'middle'; g.textAlign = s > 0 ? 'left' : 'right';
+    const tx = exC + s * 34 * U;
+    g.font = `${L.weight} ${L.size * U}px ${L.font}`;
+    outlined(L.text, tx, ey - (L.sub ? L.size * U * .32 : 0), L.size * U, L.color, L.stroke, .18);
+    if (L.sub) { const ss = Math.max(30, L.size * .62) * U; g.font = `500 ${ss}px ${FONT.cn}`; outlined(L.sub, tx, ey + L.size * U * .6, ss, L.subColor, L.stroke, .18); }
+    g.globalAlpha = 1;
+  }
+}
+function drawTexts(t) {
+  for (const T of texts) {
+    const o = win(t, T.t0, T.t1, .35, .3); if (o <= 0) continue;
+    const k = r(t, T.t0, .5), d = (1 - k) * 40 * U;
+    const dx = T.from === 'left' ? -d : T.from === 'right' ? d : 0, dy = T.from === 'up' ? -d : T.from === 'down' ? d : 0;
+    g.globalAlpha = o; g.textAlign = T.align; g.textBaseline = 'middle';
+    String(T.text).split('\n').forEach((l, i) => {
+      g.font = `${T.weight} ${T.size * U}px ${T.font}`;
+      outlined(l, T.x * W + dx, T.y * H + dy + i * T.size * U * 1.25, T.size * U, T.color, T.stroke, .14);
+    });
+    g.globalAlpha = 1;
+  }
+}
+function drawTags(t) {
+  for (const T of tags) {
+    const a = r(t, T.t0, .55), b = 1 - r(t, T.t1, .45); const o = Math.min(a, b); if (o <= 0) continue;
+    const dx = (1 - a) * -60 * U + (1 - b) * -40 * U;
+    g.globalAlpha = o; g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+    g.font = `500 ${28 * U}px ${FONT.mono}`;
+    outlined(`PART ${T.no}`, 115 * U + dx, 131 * U, 28 * U, theme.ink2 || '#6B6B65', theme.bg || null, .4);
+    g.font = `800 ${74 * U}px ${FONT.heavy}`;
+    outlined(T.title, 112 * U + dx, 212 * U, 74 * U, theme.ink || '#222', theme.bg || null, .28);
+    g.globalAlpha = 1;
+  }
+}
+function drawCorners() {
+  if (!theme.corners) return;
+  const i = 55 * U, len = 60 * U; g.strokeStyle = theme.ink || '#222'; g.lineWidth = 2.5 * U;
+  for (const [x, y, sx, sy] of [[i, i, 1, 1], [W - i, i, -1, 1], [i, H - i, 1, -1], [W - i, H - i, -1, -1]]) {
+    g.beginPath(); g.moveTo(x, y + sy * len); g.lineTo(x, y); g.lineTo(x + sx * len, y); g.stroke();
+  }
+}
+
+// ---------- 声音：音效全用代码合成，不用文件 ----------
+const AC = window.AudioContext || window.webkitAudioContext;
+let ac = null, master = null, bus = null, recDest = null, noise = null;
+function audio() {
+  if (ac) return ac;
+  ac = new AC();
+  master = ac.createGain(); master.gain.value = .9; master.connect(ac.destination);
+  bus = ac.createGain(); bus.gain.value = .7; bus.connect(master);
+  if (ac.createMediaStreamDestination) { recDest = ac.createMediaStreamDestination(); master.connect(recDest); }
+  noise = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  const d = noise.getChannelData(0), R = rng(7); for (let i = 0; i < d.length; i++) d[i] = R() * 2 - 1;
+  return ac;
+}
+const env = (p, t, a, peak, d) => { p.setValueAtTime(.0001, t); p.exponentialRampToValueAtTime(Math.max(.0002, peak), t + a); p.exponentialRampToValueAtTime(.0001, t + a + d); };
+const osc = (type, f, t, dur) => { const o = ac.createOscillator(); o.type = type; o.frequency.setValueAtTime(f, t); o.start(t); o.stop(t + dur); return o; };
+const nsrc = (t, dur) => { const s = ac.createBufferSource(); s.buffer = noise; s.loop = true; s.start(t, Math.random() * .5); s.stop(t + dur); return s; };
+const SFX = {
+  pop(v = 1) { const t = ac.currentTime, o = osc('sine', 760, t, .3), gn = ac.createGain(); o.frequency.exponentialRampToValueAtTime(190, t + .12); env(gn.gain, t, .004, .55 * v, .17); o.connect(gn).connect(bus); },
+  tick(v = 1) { const t = ac.currentTime, o = osc('triangle', 2300, t, .08), gn = ac.createGain(); env(gn.gain, t, .002, .22 * v, .045); o.connect(gn).connect(bus); },
+  ding(v = 1) { const t = ac.currentTime; [[1046, .3], [2886, .1], [5650, .04]].forEach(([f, a]) => { const o = osc('sine', f, t, 1.8), gn = ac.createGain(); env(gn.gain, t, .005, a * v, 1.5); o.connect(gn).connect(bus); }); },
+  thud(v = 1) { const t = ac.currentTime, o = osc('sine', 120, t, .4), gn = ac.createGain(); o.frequency.exponentialRampToValueAtTime(42, t + .22); env(gn.gain, t, .005, .75 * v, .3); o.connect(gn).connect(bus);
+    const n = nsrc(t, .2), f = ac.createBiquadFilter(), g2 = ac.createGain(); f.type = 'lowpass'; f.frequency.value = 320; env(g2.gain, t, .002, .35 * v, .12); n.connect(f).connect(g2).connect(bus); },
+  whoosh(v = 1, dur = .5) { const t = ac.currentTime, n = nsrc(t, dur + .05), f = ac.createBiquadFilter(), gn = ac.createGain(); f.type = 'bandpass'; f.Q.value = 1.1;
+    f.frequency.setValueAtTime(260, t); f.frequency.exponentialRampToValueAtTime(2600, t + dur * .55); f.frequency.exponentialRampToValueAtTime(600, t + dur);
+    env(gn.gain, t, dur * .45, .32 * v, dur * .55); n.connect(f).connect(gn).connect(bus); },
+  rise(v = 1, dur = 1) { const t = ac.currentTime, o = osc('sawtooth', 160, t, dur + .05), n = nsrc(t, dur + .05), f = ac.createBiquadFilter(), gn = ac.createGain();
+    o.frequency.exponentialRampToValueAtTime(720, t + dur); f.type = 'lowpass'; f.frequency.setValueAtTime(400, t); f.frequency.exponentialRampToValueAtTime(5200, t + dur);
+    gn.gain.setValueAtTime(.0001, t); gn.gain.exponentialRampToValueAtTime(.16 * v, t + dur); gn.gain.exponentialRampToValueAtTime(.0001, t + dur + .05);
+    o.connect(f); n.connect(f); f.connect(gn).connect(bus); },
+  click(v = 1) { const t = ac.currentTime, n = nsrc(t, .03), f = ac.createBiquadFilter(), gn = ac.createGain(); f.type = 'highpass'; f.frequency.value = 2500; env(gn.gain, t, .001, .3 * v, .02); n.connect(f).connect(gn).connect(bus); },
+};
+let cues = [];
+function fireCues(a, b) { if (!ac) return; for (const c of cues) if (c.t > a && c.t <= b) { try { SFX[c.name]?.(c.v ?? 1, c.dur); } catch (e) { console.warn(e); } } }
+
+// ---------- 时间、播放、配音 ----------
+let customRender = null;   // 风格要后期（发光、水墨）时，用 k.setRender(t => composer.render()) 换掉默认渲染
+let DUR = 10, FPS = 30, playing = false, startPerf = 0, pausedAt = 0, lastT = 0, update = null, recorder = null;
+let voiceEl = null, voiceNode = null;
+const now = () => performance.now() / 1000;
+const filmT = () => voiceEl && playing && !AUTO ? voiceEl.currentTime : playing ? now() - startPerf : pausedAt;
+function play() {
+  if (playing) return;
+  if (pausedAt >= DUR - .01) seek(0);
+  audio(); ac.resume?.();
+  startPerf = now() - pausedAt; playing = true;
+  if (voiceEl && !AUTO) { voiceEl.currentTime = pausedAt; voiceEl.play(); }
+}
+function pause() { if (!playing) return; pausedAt = Math.min(filmT(), DUR); playing = false; voiceEl?.pause(); }
+function seek(t) { t = Math.max(0, Math.min(DUR, t)); pausedAt = t; startPerf = now() - t; lastT = t; if (voiceEl) voiceEl.currentTime = t; }
+function loadVoice(url) {
+  voiceEl = new Audio(url); voiceEl.preload = 'auto';
+  voiceEl.addEventListener('loadedmetadata', () => { DUR = Math.max(DUR, voiceEl.duration); });
+  audio(); voiceNode = ac.createMediaElementSource?.(voiceEl); voiceNode?.connect(master);
+  bus.gain.value = .45;   // 有配音时音效让一让
+}
+
+function renderAt(t) {
+  if (update) update(t);
+  if (customRender) customRender(t); else renderer.render(scene, camera);
+  g.globalAlpha = 1; g.clearRect(0, 0, W, H);
+  g.drawImage(renderer.domElement, 0, 0, W, H);
+  drawCorners(); drawTags(t); drawLabels(t); drawTexts(t); drawCaption(t);
+}
+const ui = { play: document.getElementById('bPlay'), seek: document.getElementById('seek'), tm: document.getElementById('tm') };
+let dragging = false;
+function loop() {
+  let t = Math.min(filmT(), DUR);
+  if (playing && t > lastT && t - lastT < .5) fireCues(lastT, t);
+  lastT = t;
+  renderAt(t);
+  ui.play.textContent = playing ? '暂停' : '播放';
+  if (!dragging) ui.seek.value = String(Math.round(t / DUR * 1000));
+  ui.tm.textContent = t.toFixed(1) + ' / ' + DUR.toFixed(1) + 's';
+  if (playing && t >= DUR) { pause(); pausedAt = DUR; if (recorder) setTimeout(() => recorder.stop(), 400); }
+  requestAnimationFrame(loop);
+}
+
+// ---------- 录成视频（浏览器自带录制，录的就是画面＋音效＋配音） ----------
+function record() {
+  audio(); ac.resume?.();
+  const tracks = [...out.captureStream(FPS).getVideoTracks()];
+  if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const types = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mime = types.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+  if (!mime) { alert('这个浏览器不支持录制，换最新版 Chrome 试试'); return; }
+  const chunks = [], rec = new MediaRecorder(new MediaStream(tracks), { mimeType: mime, videoBitsPerSecond: 16e6 * SCALE * SCALE });
+  rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+  rec.onstop = () => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type: mime }));
+    a.download = '3D动画.' + (mime.includes('mp4') ? 'mp4' : 'webm'); a.click();
+    recorder = null; document.body.classList.remove('rec');
+  };
+  pause(); seek(0); document.body.classList.add('rec'); recorder = rec; rec.start(250);
+  setTimeout(play, 300);
+}
+
+// ---------- 入口：场景在文件最后调用 start({...}) ----------
+function parseSRT(s) {
+  const toS = x => { const m = String(x).trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/); return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] + +m[4] / 1000 : 0; };
+  const res = [];
+  for (const blk of String(s).replace(/\r/g, '').split(/\n\s*\n/)) {
+    const ls = blk.trim().split('\n'), i = ls.findIndex(l => l.includes('-->')); if (i < 0) continue;
+    const [a, b] = ls[i].split('-->'), text = ls.slice(i + 1).join(' ').trim(); if (text) res.push([toS(a), toS(b), text]);
+  }
+  return res;
+}
+async function start(film) {
+  // 先等字体到位，不然第一帧和字贴图会用错字体
+  try { await Promise.all(['800 80px TitleHeavy', `600 60px ${FONT.cn}`, `400 60px ${FONT.kai}`, `400 60px ${FONT.song}`].map(f => document.fonts.load(f, '中文'))); } catch (e) {}
+  [W, H] = RATIOS[film.ratio || '16:9'] || RATIOS['16:9'];
+  W *= SCALE; H *= SCALE; U = Math.min(W, H) / 1080;
+  out.width = W; out.height = H; renderer.setSize(W, H, false); fit();
+  FPS = film.fps || 30;
+  theme = { bg: '#202020', ink: '#222', ink2: '#6B6B65', ...(film.theme || {}) };
+  scene.background = new THREE.Color(theme.bg);
+  captions = film.srt ? parseSRT(film.srt) : (film.captions || []);
+  DUR = film.seconds || (captions.length ? captions[captions.length - 1][1] + .8 : 10);
+  camera = new THREE.PerspectiveCamera(32, W / H, .1, 500); camera.position.set(8, 6, 10); camera.lookAt(0, 0, 0);
+  for (const c of film.sfx || []) cues.push({ t: c[0], name: c[1], ...(c[2] || {}) });
+  const kit = {
+    THREE, scene, renderer, W, H, U, FONT, E, r, win, stag, pop, lerp, clamp01, rng,
+    get camera() { return camera; },
+    setCamera(c) { camera = c; },
+    setRender(fn) { customRender = fn; },                 // 自己接管渲染（比如 EffectComposer），fn(t) 里把这一帧画到 renderer 上
+    px: n => n * U,
+    beats: captions.map(c => c[0]),                       // 每句字幕（或配音每句）开始的时间
+    sfx(t, name, o = {}) { cues.push({ t, name, ...o }); },
+    label(o) { labels.push({ dx: 160, dy: -110, size: 46, weight: 700, font: FONT.cn, color: theme.ink, line: theme.ink, stroke: theme.bg, subColor: theme.ink2, ...o }); },
+    text(o) { texts.push({ x: .5, y: .45, size: 84, weight: 800, font: FONT.heavy, color: theme.ink, stroke: null, align: 'center', from: 'up', ...o }); },
+    tag(o) { tags.push(o); },
+    textTexture, textPlane, thickText, edges,
+  };
+  update = film.build(kit) || null;
+  for (const m of lineMats) { m.resolution.set(W, H); m.linewidth = m.userData.w * U; }
+  if (film.voice) loadVoice(film.voice);
+  window.__film = { duration: () => DUR, seek: t => { pause(); seek(t); renderAt(t); }, play, pause };
+  renderAt(0);
+  requestAnimationFrame(loop);
+  if (AUTO) { document.getElementById('hint').style.display = 'none'; play(); }
+}
+
+// ---------- 按钮 ----------
+const hint = document.getElementById('hint');
+hint.onclick = () => { hint.style.display = 'none'; play(); };
+document.getElementById('bPlay').onclick = () => playing ? pause() : play();
+document.getElementById('bRe').onclick = () => { seek(0); play(); };
+document.getElementById('bRec').onclick = record;
+ui.seek.oninput = () => { dragging = true; pause(); seek(+ui.seek.value / 1000 * DUR); };
+ui.seek.onchange = () => { dragging = false; };
+document.getElementById('fVoice').onchange = e => { const f = e.target.files[0]; if (f) { pause(); loadVoice(URL.createObjectURL(f)); seek(0); } };
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); hint.style.display = 'none'; playing ? pause() : play(); }
+  if (e.key === 'r' || e.key === 'R') { seek(0); play(); }
+});
+// ===================== 底座到此结束 =====================
+
+
+// ===================== 场景：年兽的故事（剪纸）=====================
+// 分段：
+// 1  0.3–3.5   很久以前有只年兽         —— 山头上，年兽从纸面上"立"起来
+// 2  3.6–7.0   每到除夕它就下山吓人     —— 镜头移到山脚村子，年兽三跳下山
+// 3  7.1–11.0  它怕红色怕响声怕火光     —— 红纸、鞭炮、灯笼依次弹出，年兽一次次往后缩
+// 4  11.1–15.0 人们贴红纸放鞭炮点灯笼   —— 门上贴对联、鞭炮噼啪、屋檐挂灯笼
+// 5  15.1–17.8 年兽被吓跑再也不敢来了   —— 年兽转身，跳回山里不见了
+// 6  17.9–22.3 过年贴红放鞭炮就为吓跑年兽 —— 横批、对联滑入，金色窗花"啪"地展开
+start({
+  ratio: '4:3',
+  seconds: 22.6,
+  theme: { bg: '#F3E9D2', ink: '#2B1D14', ink2: '#7A5A3C', capColor: '#2B1D14', capStroke: '#F3E9D2', capFont: '"Kaiti SC","STKaiti","KaiTi","Noto Serif CJK SC",serif', capWeight: 700 },
+  captions: [
+    [0.3, 3.5, '很久以前有只年兽'],
+    [3.6, 7.0, '每到除夕它就下山吓人'],
+    [7.1, 11.0, '它怕红色怕响声怕火光'],
+    [11.1, 15.0, '人们贴红纸放鞭炮点灯笼'],
+    [15.1, 17.8, '年兽被吓跑再也不敢来了'],
+    [17.9, 22.4, '过年贴红放鞭炮就为吓跑年兽'],
+  ],
+  sfx: [
+    [0.4, 'whoosh'], [1.15, 'click'],                         // 1 年兽立起来
+    [5.5, 'thud', { v: .6 }], [6.18, 'thud', { v: .7 }], [6.86, 'thud'],   // 2 三跳下山
+    [7.5, 'whoosh'], [8.5, 'pop'], [8.68, 'pop'], [9.5, 'ding'],          // 3 红纸 / 鞭炮 / 灯笼
+    [11.0, 'whoosh', { v: .6 }],
+    [12.25, 'click'], [12.55, 'click'],                                     // 4 贴对联
+    [13.2, 'pop'], [13.5, 'pop'], [13.8, 'pop'], [14.1, 'pop'],             //   放鞭炮
+    [14.4, 'ding'],                                                         //   点灯笼
+    [15.1, 'whoosh'], [15.95, 'thud', { v: .4 }],                           // 5 转身逃跑
+    [17.8, 'whoosh', { v: .5, dur: 1 }],                                    // 6 镜头移过去
+    [19.65, 'click'], [20.1, 'click'], [20.4, 'click'],
+    [20.6, 'whoosh'], [21.35, 'ding'],
+  ],
+  build(k) {
+    // —— 剪纸小工具 ——
+    const { THREE, scene } = k;
+    const RED = '#C8102E', GOLD = '#DDAA48', PAPER = '#F3E9D2', KAI = '"Kaiti SC","STKaiti","KaiTi","Noto Serif CJK SC",serif';
+    const P = {
+      keep(x) { x.globalCompositeOperation = 'source-over'; x.fillStyle = x.strokeStyle = '#fff'; },
+      cut(x) { x.globalCompositeOperation = 'destination-out'; x.fillStyle = x.strokeStyle = '#000'; },
+      rect(x, x0, y0, w, h) { x.fillRect(x0, y0, w, h); },
+      circle(x, cx, cy, r) { x.beginPath(); x.arc(cx, cy, r, 0, Math.PI * 2); x.fill(); },
+      ring(x, cx, cy, r, wd) { x.lineWidth = wd; x.beginPath(); x.arc(cx, cy, r, 0, Math.PI * 2); x.stroke(); },
+      diamond(x, cx, cy, r) { x.beginPath(); x.moveTo(cx, cy - r); x.lineTo(cx + r, cy); x.lineTo(cx, cy + r); x.lineTo(cx - r, cy); x.closePath(); x.fill(); },
+      flower(x, cx, cy, r, n = 6) { for (let i = 0; i < n; i++) { x.save(); x.translate(cx, cy); x.rotate(i / n * Math.PI * 2); x.beginPath(); x.ellipse(r * .55, 0, r * .47, r * .25, 0, 0, Math.PI * 2); x.fill(); x.restore(); } },
+      crescents(x, cx, cy, R, n, s) { for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2; x.save(); x.translate(cx + Math.cos(a) * R, cy + Math.sin(a) * R); x.rotate(a); x.beginPath(); x.arc(0, 0, s, -1.25, 1.25); x.arc(-s * .5, 0, s * .82, 1.05, -1.05, true); x.closePath(); x.fill(); x.restore(); } },
+      sawtooth(x, x0, y0, x1, y1, n, d) { const L = Math.hypot(x1 - x0, y1 - y0), nx = -(y1 - y0) / L * d, ny = (x1 - x0) / L * d; x.beginPath(); for (let i = 0; i < n; i++) { const a = i / n, b = (i + .5) / n, c = (i + 1) / n; x.moveTo(x0 + (x1 - x0) * a, y0 + (y1 - y0) * a); x.lineTo(x0 + (x1 - x0) * b + nx, y0 + (y1 - y0) * b + ny); x.lineTo(x0 + (x1 - x0) * c, y0 + (y1 - y0) * c); } x.fill(); },
+      cloud(x, cx, cy, s) { [[0, 0, .5], [.55, -.15, .38], [-.5, -.1, .35]].forEach(([dx, dy, r]) => { x.beginPath(); x.arc(cx + dx * s, cy + dy * s, r * s, 0, Math.PI * 2); x.fill(); }); x.lineWidth = s * .16; x.lineCap = 'round'; x.beginPath(); x.moveTo(cx + .85 * s, cy + .2 * s); x.quadraticCurveTo(cx + 1.45 * s, cy + .2 * s, cx + 1.25 * s, cy - .3 * s); x.stroke(); },
+      text(x, str, cx, cy, size, font = KAI, weight = 900) { const S = x.__S; x.save(); x.setTransform(1, 0, 0, 1, 0, 0); x.font = `${weight} ${size * S}px ${font}`; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText(str, cx * S, cy * S); x.restore(); },
+    };
+    function paperCut(draw, w = 2, h = 2, o = {}) {
+      const res = o.res || 1024, cw = w >= h ? res : Math.round(res * w / h), ch = w >= h ? Math.round(res * h / w) : res;
+      const c = document.createElement('canvas'); c.width = cw; c.height = ch;
+      const x = c.getContext('2d'); x.__S = cw / w; x.scale(x.__S, x.__S); P.keep(x);
+      draw(x, w, h);
+      if (o.mirror) { x.setTransform(1, 0, 0, 1, 0, 0); x.globalCompositeOperation = 'source-over'; x.clearRect(cw / 2, 0, cw - cw / 2, ch); x.save(); x.translate(cw, 0); x.scale(-1, 1); x.drawImage(c, 0, 0, cw / 2, ch, 0, 0, cw / 2, ch); x.restore(); }
+      if (o.after) { x.setTransform(x.__S, 0, 0, x.__S, 0, 0); P.keep(x); o.after(x, w, h); }
+      const tex = new THREE.CanvasTexture(c); tex.anisotropy = 8;
+      const mat = o.gold ? new THREE.MeshStandardMaterial({ color: GOLD, metalness: .45, roughness: .4, alphaMap: tex, alphaTest: .5, side: THREE.DoubleSide })
+                         : new THREE.MeshStandardMaterial({ color: o.color || RED, roughness: .85, alphaMap: tex, alphaTest: .5, side: THREE.DoubleSide });
+      const half = left => { const g = new THREE.PlaneGeometry(w / 2, h), uv = g.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setX(i, uv.getX(i) * .5 + (left ? 0 : .5)); g.translate(left ? -w / 4 : w / 4, 0, 0); const m = new THREE.Mesh(g, mat); m.castShadow = m.receiveShadow = true; return m; };
+      const grp = new THREE.Group(), hinge = new THREE.Group(); hinge.add(half(false)); grp.add(half(true), hinge);
+      grp.fold = u => { hinge.rotation.y = -(1 - k.clamp01(u)) * Math.PI * .97; };
+      grp.fold(1); return grp;
+    }
+    function ricePaper(w = 40, h = 26) {
+      const c = document.createElement('canvas'); c.width = c.height = 1024; const x = c.getContext('2d'), R = k.rng(5);
+      x.fillStyle = PAPER; x.fillRect(0, 0, 1024, 1024);
+      for (let i = 0; i < 2600; i++) { x.strokeStyle = `rgba(140,105,60,${.03 + R() * .05})`; x.lineWidth = .5 + R(); const px = R() * 1024, py = R() * 1024, a = R() * 6.28, l = 6 + R() * 26; x.beginPath(); x.moveTo(px, py); x.quadraticCurveTo(px + Math.cos(a + .6) * l / 2, py + Math.sin(a + .6) * l / 2, px + Math.cos(a) * l, py + Math.sin(a) * l); x.stroke(); }
+      const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(w / 7, h / 7);
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ map: tex, roughness: 1 })); m.receiveShadow = true; return m;
+    }
+    // 宣纸墙铺宽一点：故事从左边的山走到右边的结尾
+    const wall = ricePaper(64, 34); wall.position.x = 6; scene.add(wall);
+    const key = new THREE.DirectionalLight('#FFF0DC', 2.4); key.position.set(-5, 7, 9); key.castShadow = true;
+    key.shadow.mapSize.set(2048, 2048); key.shadow.radius = 5; key.shadow.bias = -.0005; Object.assign(key.shadow.camera, { left: -12, right: 12, top: 9, bottom: -9, near: 1, far: 40 });
+    scene.add(key, key.target, new THREE.HemisphereLight('#FFF6E8', '#E9D8BC', 1.0));
+    const cam = k.camera;
+    cam.fov = 24; cam.position.set(0, 0, 22); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
+    const sway = (t, seed = 0) => Math.sin(t * 1.7 + seed * 2.3) * .04 + Math.sin(t * 2.9 + seed) * .02;
+    const PI = Math.PI;
+
+    // 把一张纸放到世界里：x, y 是纸中心，z 是离墙多远
+    const put = (obj, x, y, z, parent = scene) => { obj.position.set(x, y, z); parent.add(obj); return obj; };
+    // 做一个"挂点"：pivot 在 (x,y,z)，纸挂在它下面（往下 off）
+    const hang = (paper, off, x, y, z, parent = scene) => { const p = new THREE.Group(); paper.position.y = -off; p.add(paper); return put(p, x, y, z, parent); };
+
+    // ================= 远景：月亮、云、两层山 =================
+    const moon = put(paperCut(x => {
+      P.circle(x, .75, .75, .72);
+      P.cut(x); P.crescents(x, .75, .75, .55, 12, .075); P.flower(x, .75, .75, .3, 8);
+    }, 1.5, 1.5, { gold: true, mirror: true }), -5.2, 3.0, .15);
+
+    const clouds = [[-2.9, 3.6, 0], [1.9, 3.1, 1]].map(([cx, cy, i]) => put(paperCut(x => {
+      P.cloud(x, .6, .45, .4); P.cut(x); P.circle(x, .6, .45, .06);
+    }, 1.4, .8), cx, cy, .2));
+
+    // 山：用世界坐标写山脊，再换成画布坐标
+    const ridgeY = (pts, wx) => { for (let i = 0; i < pts.length - 1; i++) { const [a, b] = [pts[i], pts[i + 1]]; if (wx >= a[0] && wx <= b[0]) return k.lerp(a[1], b[1], (wx - a[0]) / (b[0] - a[0])); } return -99; };
+    function mountain(pts, x0, x1, y0, y1, solid) {
+      const w = x1 - x0, h = y1 - y0, C = ([wx, wy]) => [wx - x0, y1 - wy];
+      const poly = (x, dy) => { x.beginPath(); pts.forEach((p, i) => { const [cx, cy] = C(p); i ? x.lineTo(cx, cy + dy) : x.moveTo(cx, cy + dy); }); };
+      const g = paperCut(x => {
+        if (!solid) {
+          // 远山：只剪出三道山脊线
+          x.lineJoin = 'round'; x.lineCap = 'round';
+          [[0, .14], [.5, .07], [1.0, .05]].forEach(([dy, lw]) => { x.lineWidth = lw; poly(x, dy); x.stroke(); });
+          // 山脊上点几棵小松
+          [[-5.6], [-3.0], [-0.6]].forEach(([px]) => { const [cx, cy] = C([px, ridgeY(pts, px)]); for (let j = 0; j < 3; j++) { x.beginPath(); x.moveTo(cx, cy - .55 + j * .16); x.lineTo(cx + .16 + j * .04, cy - .3 + j * .16); x.lineTo(cx - .16 - j * .04, cy - .3 + j * .16); x.fill(); } x.fillRect(cx - .025, cy - .2, .05, .25); });
+        } else {
+          // 近山：一道粗山脊，下面剪出鱼鳞纹（留纸），露出宣纸
+          x.lineJoin = 'round'; x.lineCap = 'round'; x.lineWidth = .17; poly(x, .02); x.stroke();
+          x.lineWidth = .05;
+          for (let row = 0; row < 12; row++) for (let col = 0; col < 40; col++) {
+            const wx = x0 + col * .38 + (row % 2) * .19, wy = y1 - .9 - row * .3;
+            if (wy < ridgeY(pts, wx) - .35 && wy > y0 + .2) { const [cx, cy] = C([wx, wy]); x.beginPath(); x.arc(cx, cy, .16, .15, PI - .15); x.stroke(); }
+          }
+          // 小松树
+          [-5.6, -4.8, -2.5].forEach(px => { const [cx, cy] = C([px, ridgeY(pts, px)]); for (let j = 0; j < 3; j++) { x.beginPath(); x.moveTo(cx, cy - .6 + j * .17); x.lineTo(cx + .17 + j * .05, cy - .33 + j * .17); x.lineTo(cx - .17 - j * .05, cy - .33 + j * .17); x.fill(); } x.fillRect(cx - .03, cy - .2, .06, .25); });
+        }
+      }, w, h, { res: 2048 });
+      g.position.set((x0 + x1) / 2, (y0 + y1) / 2, 0); return g;
+    }
+    const backRidge = [[-8, -.4], [-5.6, 2.0], [-4.4, 1.0], [-3.0, 2.6], [-1.6, 1.2], [-.6, 1.7], [1.2, -.4], [3, -1.6]];
+    const frontRidge = [[-8, -1.6], [-5.2, .3], [-3.6, -.6], [-1.8, .3], [-.4, .25], [1.4, -1.9], [3.5, -3.2]];
+    const backMt = mountain(backRidge, -8, 3, -3, 3.2, false); backMt.position.z = .1; scene.add(backMt);
+    const frontMt = mountain(frontRidge, -8, 3.5, -3.4, 1.1, true); frontMt.position.z = .3; scene.add(frontMt);
+
+    // ================= 村子：三间房 =================
+    const smallCouplet = () => paperCut(x => { P.rect(x, 0, 0, .2, .62); P.cut(x); [.14, .31, .48].forEach(y => P.diamond(x, .1, y, .05)); }, .2, .62);
+    function house(hx, w, h) {
+      const paper = paperCut(x => {
+        const c = w / 2;
+        // 屋顶，两头翘
+        x.beginPath(); x.moveTo(.02, .74); x.quadraticCurveTo(.28, .9, .55, .62); x.lineTo(c, .2); x.lineTo(c, .98); x.lineTo(.3, .98); x.quadraticCurveTo(.14, .92, .02, .74); x.fill();
+        P.sawtooth(x, c - .02, .25, .58, .63, 6, .12);
+        P.rect(x, c - .05, .02, .1, .2); P.circle(x, c, .06, .07);
+        P.cut(x); for (let px = .42; px < c - .05; px += .17) P.circle(x, px, .89, .035);
+        // 墙：只留框
+        P.keep(x); P.rect(x, .3, .98, c, h - .98);
+        P.cut(x); P.rect(x, .38, 1.06, c, h - 1.06 - .08);
+        // 门框
+        P.keep(x); P.rect(x, c - .36, 1.42, .07, h - 1.42); P.rect(x, c - .36, 1.42, .37, .07);
+        // 窗：靠左墙的格子窗
+        x.lineWidth = .04; x.strokeRect(.4, 1.12, .3, .3); P.rect(x, .4, 1.255, .3, .03); P.rect(x, .535, 1.12, .03, .3);
+        P.rect(x, .18, h - .07, c, .07);
+      }, w, h, { mirror: true });
+      const grp = new THREE.Group(); paper.position.y = h / 2; grp.add(paper); put(grp, hx, -3.0, .25);
+      // 门两边的对联（第 4 段贴上去）
+      grp.couplets = [-1, 1].map(s => hang(smallCouplet(), .31, s * .52, h - 1.5, .05, grp));
+      grp.lanternHooks = [-1, 1].map(s => [s * (w / 2 - .3), h - .97]);
+      return grp;
+    }
+    const houses = [house(3.7, 2.2, 2.3), house(5.95, 2.4, 2.6), house(8.0, 1.9, 2.1)];
+
+    // 地面：一长条带锯齿草边的红纸，最前面一层
+    const ground = put(paperCut(x => {
+      P.rect(x, 0, .25, 34, 2.15); P.sawtooth(x, 34, .27, 0, .27, 140, .2);
+      P.cut(x); for (let px = .2; px < 34; px += .45) { P.diamond(x, px, .62, .07); P.circle(x, px + .22, .95, .045); }
+    }, 34, 2.4, { res: 4096 }), 6, -4.1, .55);
+
+    // ================= 年兽 =================
+    const BW = 3, BH = 2.1;
+    const beastPaper = paperCut(x => {
+      // 尾巴
+      x.lineWidth = .13; x.lineCap = 'round'; x.beginPath(); x.moveTo(.6, 1.0); x.quadraticCurveTo(.05, .98, .2, .48); x.stroke();
+      P.flower(x, .2, .42, .22, 5);
+      // 身子、脖子、头、嘴
+      x.beginPath(); x.ellipse(1.35, 1.15, .95, .5, 0, 0, PI * 2); x.fill();
+      x.beginPath(); x.moveTo(1.75, .8); x.lineTo(2.15, .5); x.lineTo(2.5, 1.0); x.lineTo(2.0, 1.42); x.closePath(); x.fill();
+      P.circle(x, 2.3, .78, .42);
+      x.beginPath(); x.ellipse(2.65, .92, .32, .2, -.15, 0, PI * 2); x.fill();
+      // 两只角
+      x.beginPath(); x.moveTo(2.05, .5); x.quadraticCurveTo(1.82, .25, 1.98, .04); x.quadraticCurveTo(2.05, .3, 2.25, .42); x.fill();
+      x.beginPath(); x.moveTo(2.38, .4); x.quadraticCurveTo(2.42, .14, 2.66, .06); x.quadraticCurveTo(2.55, .28, 2.56, .46); x.fill();
+      // 背上的鬃毛
+      P.sawtooth(x, 2.0, .66, .55, .95, 8, .2);
+      // 四条腿
+      [[.62, .06], [.95, -.04], [1.6, .06], [1.92, -.04]].forEach(([lx, tl]) => { x.save(); x.translate(lx, 1.38); x.rotate(tl); x.fillRect(-.1, 0, .2, .62); x.restore(); x.beginPath(); x.ellipse(lx - .62 * Math.sin(tl) + .04, 2.0, .15, .08, 0, 0, PI * 2); x.fill(); });
+      // 镂空：眼睛、张开的嘴、鼻孔、身上的花纹
+      P.cut(x);
+      P.circle(x, 2.33, .7, .09);
+      x.beginPath(); x.moveTo(3.0, .99); x.lineTo(2.52, 1.0); x.lineTo(2.94, 1.14); x.closePath(); x.fill();
+      P.circle(x, 2.86, .84, .035);
+      P.crescents(x, 1.3, 1.12, .28, 8, .08); P.circle(x, 1.3, 1.12, .07);
+      for (let i = 0; i < 6; i++) P.diamond(x, .78 + i * .2, 1.48, .05);
+      x.lineWidth = .045; x.beginPath(); x.arc(.75, 1.05, .16, -2.6, 1.0); x.stroke();
+      x.beginPath(); x.arc(1.85, .98, .13, -2.2, 1.3); x.stroke();
+      P.circle(x, .2, .42, .05);
+      // 牙
+      P.keep(x); P.sawtooth(x, 2.58, .995, 2.95, .985, 4, .065);
+    }, BW, BH);
+    const headMark = new THREE.Object3D(); headMark.position.set(2.35 - BW / 2, BH / 2 - .7, 0); beastPaper.add(headMark);
+    const stand = new THREE.Group(); beastPaper.position.y = BH / 2; stand.add(beastPaper);   // 底边当铰链：从躺着"立"起来
+    const flip = new THREE.Group(); flip.add(stand);                                          // 转身用
+    const beast = new THREE.Group(); beast.add(flip); scene.add(beast);
+
+    // ================= 第 3 段：三样年兽怕的东西 =================
+    const crackers = (h) => paperCut(x => {
+      const c = .35; P.rect(x, c - .02, 0, .04, h);
+      for (let i = 0; i < Math.floor((h - .25) / .16); i++) { x.save(); x.translate(c - .14, .2 + i * .16); x.rotate(.42); x.fillRect(-.14, -.045, .28, .09); x.restore(); }
+      P.cut(x); for (let i = 0; i < Math.floor((h - .25) / .16); i++) P.circle(x, c - .2, .17 + i * .16, .018);
+    }, .7, h, { mirror: true });
+    const lanternPaper = () => paperCut(x => {
+      const c = .45;
+      P.rect(x, c - .015, 0, .03, .14); P.rect(x, c - .17, .12, .34, .09);
+      x.beginPath(); x.ellipse(c, .58, .42, .36, 0, 0, PI * 2); x.fill();
+      P.rect(x, c - .17, .92, .34, .08); P.rect(x, c - .14, 1.0, .03, .19); P.rect(x, c - .06, 1.0, .03, .2);
+      P.cut(x); x.lineWidth = .03;
+      [[.2, .3], [.33, .3]].forEach(([rx, ry]) => { x.beginPath(); x.ellipse(c, .58, rx, ry, 0, PI - 1.0, PI + 1.0); x.stroke(); });
+      P.diamond(x, c, .58, .08);
+    }, .9, 1.2, { gold: true, mirror: true });
+    const items = [
+      put(paperCut(x => { P.diamond(x, .65, .65, .63); P.cut(x); P.flower(x, .65, .65, .34, 8); P.crescents(x, .65, .65, .47, 8, .06); }, 1.3, 1.3, { mirror: true }), 2.6, 1.0, .6),
+      hang(crackers(1.6), .8, 4.0, 1.8, .6),
+      put(lanternPaper(), 5.4, 1.0, .6),
+    ];
+    const ITEM_T = [7.5, 8.5, 9.5];
+    [['怕红色', 0], ['怕响声', 1], ['怕火光', 2]].forEach(([text, i]) => k.label({ text, at: items[i], t0: ITEM_T[i] + .2, t1: 10.9, dx: -40, dy: -150, size: 54, font: KAI, weight: 900 }));
+    k.label({ text: '年兽', at: headMark, t0: 1.4, t1: 3.4, dx: 150, dy: -120, size: 66, font: KAI, weight: 900 });
+
+    // ================= 第 4 段：鞭炮、火星、灯笼 =================
+    const string = hang(crackers(1.75), .875, 2.73, -1.5, .58);
+    const SPARK_T = [13.2, 13.2, 13.5, 13.5, 13.8, 14.1, 14.1];
+    const SPARK_P = [[-.55, -1.3], [.5, -1.05], [-.4, -.7], [.55, -1.6], [-.6, -1.75], [.45, -.45], [-.35, -1.2]];
+    const sparks = SPARK_P.map(([dx, dy], i) => put(paperCut(x => {
+      P.diamond(x, .25, .25, .24); x.save(); x.translate(.25, .25); x.rotate(PI / 4); x.fillRect(-.12, -.12, .24, .24); x.restore();
+      P.cut(x); P.circle(x, .25, .25, .05);
+    }, .5, .5, { mirror: true, gold: i % 2 === 1 }), 2.73 + dx, -1.5 + dy, .65));
+    const LANTERN_T = [14.3, 14.42, 14.54, 14.66];
+    const lanterns = [[0, 1], [1, 0], [1, 1], [2, 0]].map(([hi, side]) => {
+      const [lx, ly] = houses[hi].lanternHooks[side];
+      const l = hang(lanternPaper(), .6 * .55, lx, ly, .12, houses[hi]); l.children[0].scale.setScalar(.55); l.children[0].position.y = -.6 * .55; return l;
+    });
+
+    // ================= 第 6 段：横批、对联、窗花 =================
+    const FX = 15.6, FY = .3;
+    const couplet = (str) => paperCut(x => {
+      P.rect(x, 0, 0, 1, 3.6);
+      P.cut(x); x.lineWidth = .03; x.strokeRect(.08, .08, .84, 3.44);
+      P.diamond(x, .5, .2, .06); P.diamond(x, .5, 3.4, .06);
+      [...str].forEach((ch, i) => P.text(x, ch, .5, .72 + i * 1.08, .78));
+    }, 1, 3.6);
+    const hengpi = put(paperCut(x => {
+      P.rect(x, 0, 0, 3.4, .95); P.cut(x); x.lineWidth = .03; x.strokeRect(.07, .07, 3.26, .81);
+      P.diamond(x, .3, .475, .1); P.diamond(x, 3.1, .475, .1);
+      P.text(x, '过大年', 1.7, .5, .62);
+    }, 3.4, .95), FX, FY + 3.2, .45);
+    const cL = put(couplet('贴红纸'), FX - 3.6, FY + .1, .42), cR = put(couplet('放鞭炮'), FX + 3.6, FY + .1, .42);
+    const flower = put(paperCut(x => {
+      P.circle(x, 2, 2, 1.95);
+      P.cut(x); P.crescents(x, 2, 2, 1.76, 28, .11);
+      for (let i = 0; i < 36; i++) { const a = i / 36 * PI * 2; P.circle(x, 2 + Math.cos(a) * 1.52, 2 + Math.sin(a) * 1.52, .045); }
+      for (let i = 0; i < 24; i++) { const a = (i + .5) / 24 * PI * 2; P.diamond(x, 2 + Math.cos(a) * 1.39, 2 + Math.sin(a) * 1.39, .05); }
+    }, 4, 4, { mirror: true }), FX, FY, .5);
+    const goldText = put(paperCut(x => { P.text(x, '吓跑', 1.1, .6, .82); P.text(x, '年兽', 1.1, 1.62, .82); }, 2.2, 2.2, { gold: true }), FX, FY, .6);
+
+    // ================= 镜头 =================
+    const CAM0 = [-1.8, .6, 19];
+    const CAM = [
+      [3.6, 1.3, [1.0, -.7, 18]],      // 2 移到山脚
+      [6.95, .55, [2.2, -.6, 17]],     // 3 轻轻推近
+      [11.3, .8, [3.7, -.8, 18.5]],    // 4 看整个村子
+      [17.8, 1.4, [FX, FY, 21]],       // 6 平移到结尾
+    ];
+
+    // 年兽的路线：一跳一跳
+    const hops = (t, T0, step, dur, pts) => {
+      let p = pts[0], lift = 0;
+      for (let i = 0; i < pts.length - 1; i++) { const u = k.r(t, T0 + i * step, dur, k.E.eio); if (u > 0) { p = [k.lerp(pts[i][0], pts[i + 1][0], u), k.lerp(pts[i][1], pts[i + 1][1], u)]; lift = Math.sin(PI * u) * .5; } }
+      return [p[0], p[1] + lift];
+    };
+    const DOWN = [[-1.0, .28], [-.2, -.75], [.3, -1.95], [.5, -3.1]];
+    const RECOIL = .36, AWAY = [[.5 - RECOIL, -3.1], [-1.0, -2.0], [-2.4, -.9], [-5.2, .2]];
+    const jolt = (t, t0, f = 30) => t > t0 ? Math.exp(-(t - t0) * 6) * Math.sin((t - t0) * f) : 0;
+
+    return (t) => {
+      // —— 镜头（灯跟着镜头走，影子方向不变）——
+      let [cx, cy, cz] = CAM0;
+      for (const [t0, d, p] of CAM) { const u = k.r(t, t0, d, k.E.eio); cx = k.lerp(cx, p[0], u); cy = k.lerp(cy, p[1], u); cz = k.lerp(cz, p[2], u); }
+      cam.position.set(cx, cy, cz); cam.lookAt(cx, cy, 0);
+      key.position.set(cx - 5, cy + 7, 9); key.target.position.set(cx, cy, 0); key.target.updateMatrixWorld();
+
+      // —— 远景 ——
+      moon.rotation.z = sway(t, 3) * .4;
+      clouds.forEach((c, i) => { c.position.x = [-2.9, 1.9][i] + Math.sin(t * .35 + i * 2) * .12; });
+
+      // —— 年兽 ——
+      stand.visible = t > .38;
+      stand.rotation.x = (1 - k.r(t, .4, .85, k.E.back)) * PI / 2;          // 1 从纸面立起来
+      let recoil = 0, lean = 0, shake = 0;
+      ITEM_T.forEach(ti => { recoil += k.r(t, ti + .08, .35) * (RECOIL / 3); shake += jolt(t, ti + .08) * .07; });
+      SPARK_T.forEach((ti, i) => { if (i % 2 === 0 || ti !== SPARK_T[i - 1]) shake += jolt(t, ti, 36) * .04; });
+      lean = recoil / RECOIL * .07 + Math.sin(t * 43) * .018 * k.win(t, 12.0, 15.1, .3, .2);
+      let p;
+      if (t < 15.4) { p = hops(t, 4.9, .68, .6, DOWN); p[0] -= recoil; }
+      else p = hops(t, 15.5, .48, .45, AWAY);
+      beast.position.set(p[0], p[1], k.lerp(.42, .5, k.r(t, 4.9, 2)));
+      beast.scale.setScalar(1 + .15 * k.r(t, 4.9, 2));
+      flip.rotation.y = k.r(t, 15.1, .4, k.E.eio) * PI;                       // 5 转身
+      beast.rotation.z = (lean + shake) * (t < 15.2 ? 1 : 0);
+
+      // —— 房子被年兽落地震了一下 ——
+      houses.forEach((h, i) => { h.rotation.z = jolt(t, 6.86 + i * .04, 26) * .025; });
+
+      // —— 第 3 段三样东西 ——
+      items.forEach((it, i) => {
+        const s = k.pop(t, ITEM_T[i], .5) * (1 - k.r(t, 11.0 + i * .06, .35, k.E.ei));
+        it.scale.setScalar(Math.max(s, .0001)); it.visible = s > .001;
+        it.rotation.z = sway(t, i) * .7;
+      });
+
+      // —— 第 4 段：对联从上往下"揭"开 ——
+      houses.forEach((h, hi) => h.couplets.forEach((c, j) => {
+        const u = k.r(t, 12.0 + (hi * 2 + j) * .1, .35, k.E.eo); c.scale.y = Math.max(u, .0001); c.visible = u > .001;
+      }));
+      // 鞭炮：从屋檐垂下来，炸的时候抖
+      const su = k.r(t, 12.75, .35, k.E.eo);
+      string.scale.y = Math.max(su, .0001); string.visible = su > .001;
+      string.rotation.z = Math.sin(t * 31) * .07 * k.win(t, 13.15, 14.35, .05, .3) + sway(t, 7) * .3;
+      sparks.forEach((s, i) => {
+        const v = k.pop(t, SPARK_T[i], .28) * (1 - k.r(t, SPARK_T[i] + .3, .3, k.E.ei));
+        s.scale.setScalar(Math.max(v * 1.6, .0001)); s.visible = v > .001; s.rotation.z = (t - SPARK_T[i]) * 2;
+      });
+      lanterns.forEach((l, i) => { const v = k.pop(t, LANTERN_T[i], .45); l.scale.setScalar(Math.max(v, .0001)); l.visible = v > .001; l.rotation.z = sway(t, i + 2) * .8 * v; });
+
+      // —— 第 6 段：横批落下、对联从两边滑入、窗花对折展开、金字弹出 ——
+      hengpi.visible = t > 19.1;
+      hengpi.position.y = FY + 3.2 + (1 - k.r(t, 19.15, .55, k.E.back)) * 2.6;
+      hengpi.rotation.z = sway(t, 11) * .25 * k.r(t, 19.7, .5);
+      cL.visible = t > 19.55; cR.visible = t > 19.85;
+      cL.position.x = FX - 3.6 - (1 - k.r(t, 19.6, .55)) * 6.5; cL.rotation.z = sway(t, 12) * .35 * k.r(t, 20.1, .5);
+      cR.position.x = FX + 3.6 + (1 - k.r(t, 19.9, .55)) * 6.5; cR.rotation.z = sway(t, 13) * .35 * k.r(t, 20.4, .5);
+      flower.visible = t > 20.55;
+      flower.fold(k.r(t, 20.6, .7, k.E.back));
+      flower.scale.setScalar(k.lerp(.6, 1, k.r(t, 20.55, .4)));
+      const gv = k.pop(t, 21.3, .5);
+      goldText.scale.setScalar(Math.max(gv, .0001)); goldText.visible = gv > .001;
+      goldText.rotation.z = sway(t, 14) * .2 * gv;
+    };
+  },
+});
+</script>
+</body>
+</html>

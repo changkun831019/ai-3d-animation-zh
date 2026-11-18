@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D 讲解动画</title>
+<!-- three.js 从国内镜像加载；在国外打不开的话，把两处 registry.npmmirror.com/three/0.180.0/files 换成 cdn.jsdelivr.net/npm/three@0.180.0 -->
+<script type="importmap">
+{"imports":{
+  "three":"https://registry.npmmirror.com/three/0.180.0/files/build/three.module.min.js",
+  "three/addons/":"https://registry.npmmirror.com/three/0.180.0/files/examples/jsm/"
+}}
+</script>
+<style>
+@font-face{font-family:"TitleHeavy";src:local("FZLTTHK--GBK1-0"),local("Lantinghei SC Heavy"),local("PingFangSC-Semibold"),local("MicrosoftYaHei-Bold"),local("Microsoft YaHei Bold"),local("NotoSansCJKsc-Black"),local("SourceHanSansSC-Heavy");font-weight:100 900}
+html,body{margin:0;height:100%;background:#0d0d0d;overflow:hidden}
+#out{position:absolute;inset:0;margin:auto;max-width:100vw;max-height:100vh;display:block}
+#hint{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;color:#fff;font:600 26px/1.5 "PingFang SC","Microsoft YaHei",sans-serif;background:rgba(0,0,0,.45);cursor:pointer;text-align:center}
+#hint small{font-weight:400;font-size:16px;opacity:.85}
+#bar{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);display:flex;gap:8px;align-items:center;padding:8px 10px;border-radius:12px;background:rgba(20,20,20,.75);color:#eee;font:14px "PingFang SC","Microsoft YaHei",sans-serif;opacity:0;transition:opacity .25s;white-space:nowrap}
+body:hover #bar{opacity:1}
+#bar button,#bar label{font:inherit;color:#111;background:#f2f2f2;border:0;border-radius:8px;padding:6px 12px;cursor:pointer}
+#bar input[type=range]{width:240px}
+#bar input[type=file]{display:none}
+body.rec #bar,body.auto #bar,body.auto #hint{display:none}
+</style>
+</head>
+<body>
+<canvas id="out"></canvas>
+<div id="hint">点一下开始播放<small>空格：暂停／继续　R：重播　鼠标移到底部：进度条、配音、录成视频</small></div>
+<div id="bar">
+  <button id="bPlay">暂停</button><button id="bRe">重播</button>
+  <input id="seek" type="range" min="0" max="1000" value="0"><span id="tm">0.0s</span>
+  <label>配音<input id="fVoice" type="file" accept="audio/*"></label>
+  <button id="bRec">录成视频</button>
+</div>
+<script>
+// 加载失败时在页面上说一声（多半是网络没取到 three.js）
+setTimeout(function () { if (!window.__film) { var h = document.getElementById('hint'); h.style.display = 'flex'; h.innerHTML = '画面没加载出来<small>多半是 three.js 没下载下来：检查网络，或按网页开头的注释换一个地址</small>'; } }, 12000);
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
+import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+
+// ===================== 底座：不正常老师 · 中文 3D 讲解动画 v0.2（MIT）=====================
+// 管：画面尺寸、时间、中文字幕和标注、音效、配音对时间、录成视频。别改这一段，场景写在文件最后的 start({...}) 里。
+// 规矩：每一帧的样子只由时间 t 决定（不要在每帧里累加），这样拖到哪一秒都对，录视频也不出错。
+
+const Q = new URLSearchParams(location.search);
+const AUTO = Q.has('auto');                 // ?auto=1：打开就播（录制工具用）
+const SCALE = +(Q.get('scale') || 1);       // ?scale=2：按两倍分辨率出（1080p → 4K）
+if (AUTO) document.body.classList.add('auto');
+
+// ---------- 曲线：别用匀速 ----------
+const clamp01 = x => x < 0 ? 0 : x > 1 ? 1 : x;
+const lerp = (a, b, u) => a + (b - a) * u;
+const E = {
+  lin: x => x,
+  eo: x => 1 - Math.pow(1 - x, 3),                       // 快出慢停：东西到位
+  eo5: x => 1 - Math.pow(1 - x, 5),
+  ei: x => x * x * x,                                      // 慢起快走：离场
+  eio: x => x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2,   // 镜头：慢起慢停
+  back: (x, s = 1.7) => 1 + (s + 1) * Math.pow(x - 1, 3) + s * Math.pow(x - 1, 2),  // 冲过头一点再回来
+  spring: (x, k = 7, z = .32) => x <= 0 ? 0 : x >= 3 ? 1 : 1 - Math.exp(-z * k * x) * Math.cos(k * Math.sqrt(1 - z * z) * x),
+};
+const r = (t, t0, d, e = E.eo) => e(clamp01((t - t0) / d));                       // 从 t0 起 d 秒走完：0→1
+const win = (t, a, b, fi = .3, fo = .3) => Math.min(clamp01((t - a) / fi), clamp01((b - t) / fo));  // a 到 b 之间可见
+const stag = (t, t0, i, step, d, e = E.eo) => r(t, t0 + i * step, d, e);        // 一排东西依次出场
+const pop = (t, t0, d = .45) => t < t0 ? 0 : E.back(clamp01((t - t0) / d), 2.2); // 弹出缩放
+const rng = (seed = 1) => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let x = Math.imul(seed ^ seed >>> 15, 1 | seed); x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x; return ((x ^ x >>> 14) >>> 0) / 4294967296; };
+
+// ---------- 字体 ----------
+const FONT = {
+  cn: '"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC",sans-serif',
+  heavy: '"TitleHeavy","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif',   // 标题用：方正兰亭特黑，没有就苹方粗体／微软雅黑粗体
+  mono: '"SF Mono",Menlo,Consolas,"Noto Sans Mono",monospace',
+  song: '"Songti SC","STSong","SimSun","Noto Serif CJK SC",serif',
+  kai: '"Kaiti SC","STKaiti","KaiTi","Noto Serif CJK SC",serif',
+};
+
+// ---------- 画布：WebGL 画 3D，2D 画布叠字，录的是叠完的那张 ----------
+const RATIOS = { '16:9': [1920, 1080], '4:3': [1440, 1080], '9:16': [1080, 1920], '1:1': [1080, 1080] };
+const out = document.getElementById('out');
+const g = out.getContext('2d');
+let W = 1920, H = 1080, U = 1;
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+let camera = new THREE.PerspectiveCamera(32, 16 / 9, .1, 500);
+function fit() {
+  const ar = W / H, vw = innerWidth, vh = innerHeight;
+  const w = Math.min(vw, vh * ar), h = w / ar;
+  out.style.width = w + 'px'; out.style.height = h + 'px';
+}
+addEventListener('resize', fit);
+
+// ---------- 中文字：贴图、平面、立体字 ----------
+function textTexture(text, o = {}) {
+  const size = o.size || 160, pad = (o.pad ?? .25) * size;
+  const font = `${o.weight || 700} ${size}px ${o.font || FONT.heavy}`;
+  const c = document.createElement('canvas'), x = c.getContext('2d');
+  x.font = font;
+  const lines = String(text).split('\n');
+  const w = Math.max(...lines.map(l => x.measureText(l).width)), lh = size * (o.lineHeight || 1.2);
+  c.width = Math.ceil(w + pad * 2); c.height = Math.ceil(lh * lines.length + pad * 2);
+  x.font = font; x.textBaseline = 'middle'; x.textAlign = 'center';
+  if (o.bg) { x.fillStyle = o.bg; x.beginPath(); x.roundRect(0, 0, c.width, c.height, (o.radius ?? .2) * size); x.fill(); }
+  lines.forEach((l, i) => {
+    const y = pad + lh * (i + .5);
+    if (o.stroke) { x.lineJoin = 'round'; x.lineWidth = o.strokeWidth || size * .12; x.strokeStyle = o.stroke; x.strokeText(l, c.width / 2, y); }
+    if (o.glow) { x.shadowColor = o.glow; x.shadowBlur = size * (o.glowSize || .35); }
+    x.fillStyle = o.color || '#222'; x.fillText(l, c.width / 2, y); x.shadowBlur = 0;
+  });
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 8;
+  return { map, aspect: c.width / c.height, canvas: c };
+}
+// 立在场景里的中文字（招牌、标签）：高 h 米
+function textPlane(text, h = 1, o = {}) {
+  const { map, aspect } = textTexture(text, o);
+  return new THREE.Mesh(new THREE.PlaneGeometry(aspect * h, h),
+    new THREE.MeshBasicMaterial({ map, transparent: true, alphaTest: .02, side: THREE.DoubleSide, toneMapped: false }));
+}
+// 有厚度的中文立体字：同一张字叠很多层，前脸 color、侧面 side
+function thickText(text, h = 1, o = {}) {
+  const depth = o.depth ?? h * .22, n = o.layers ?? 28;
+  const tex = textTexture(text, { ...o, color: '#ffffff', stroke: null, glow: null, bg: null });
+  const geo = new THREE.PlaneGeometry(tex.aspect * h, h), grp = new THREE.Group();
+  const cf = new THREE.Color(o.color || '#ffffff'), cs = new THREE.Color(o.side || '#8a8a84');
+  for (let i = 0; i < n; i++) {
+    const u = i / (n - 1);
+    const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: tex.map, alphaTest: .5, side: THREE.DoubleSide, toneMapped: false,
+      color: i === n - 1 ? cf : cs.clone().lerp(cf, u * .2) }));
+    m.position.z = -depth / 2 + depth * u; grp.add(m);
+  }
+  return grp;
+}
+// 粗一点的描边线（WebGL 普通线只有 1 像素）：给几何体描棱
+let lineMats = [];
+function edges(geo, o = {}) {
+  const lg = new LineSegmentsGeometry().fromEdgesGeometry(new THREE.EdgesGeometry(geo, o.angle ?? 25));
+  const m = new LineMaterial({ color: o.color || '#2A2A2A', linewidth: (o.width ?? 2.2) * U, transparent: (o.opacity ?? 1) < 1, opacity: o.opacity ?? 1 });
+  m.resolution.set(W, H); m.userData.w = o.width ?? 2.2; lineMats.push(m);
+  return new LineSegments2(lg, m);
+}
+
+// ---------- 屏幕上的字：字幕、标注、大字、段标签、取景框 ----------
+let theme = {}, captions = [], labels = [], texts = [], tags = [];
+const tmpV = new THREE.Vector3();
+// 字幕去标点（three.js、1.5 这种字母数字中间的点保留）
+const stripPunct = s => s.replace(/[，。、；：！？“”‘’（）《》…—]/g, ' ').replace(/(?<![A-Za-z0-9])[.,;:!?"'()]|[.,;:!?"'()](?![A-Za-z0-9])/g, ' ').replace(/\s+/g, ' ').trim();
+function outlined(text, x, y, size, fill, stroke, sw = .16) {
+  if (stroke) { g.lineJoin = 'round'; g.lineWidth = size * sw; g.strokeStyle = stroke; g.strokeText(text, x, y); }
+  g.fillStyle = fill; g.fillText(text, x, y);
+}
+function drawCaption(t) {
+  const c = captions.find(c => t >= c[0] && t < c[1]); if (!c) return;
+  const o = Math.min(clamp01((t - c[0]) / .08), clamp01((c[1] - t) / .08));
+  const text = theme.capPunct ? c[2] : stripPunct(c[2]);
+  const size = (theme.capSize || 58) * U;
+  g.font = `${theme.capWeight || 600} ${size}px ${theme.capFont || FONT.cn}`;
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.globalAlpha = o;
+  let lines = [text];
+  const tw = g.measureText(text).width, maxW = W * .84;
+  if (tw > maxW) { const n = Math.ceil(tw / maxW), per = Math.ceil(text.length / n); lines = []; for (let i = 0; i < text.length; i += per) lines.push(text.slice(i, i + per)); }
+  const lh = size * 1.28, y0 = H * (theme.capY || .9) - (lines.length - 1) * lh;
+  lines.forEach((l, i) => outlined(l, W / 2, y0 + i * lh, size, theme.capColor || '#fff', theme.capStroke === undefined ? 'rgba(0,0,0,.6)' : theme.capStroke));
+  g.globalAlpha = 1;
+}
+function drawLabels(t) {
+  for (const L of labels) {
+    const o = win(t, L.t0, L.t1, .25, .25); if (o <= 0) continue;
+    const at = typeof L.at === 'function' ? L.at(t) : L.at.isObject3D ? L.at.getWorldPosition(tmpV) : L.at;
+    const p = tmpV.copy(at).project(camera); if (p.z > 1) continue;
+    const x = (p.x * .5 + .5) * W, y = (-p.y * .5 + .5) * H, k = r(t, L.t0, .4), s = Math.sign(L.dx || 1);
+    // 字别跑出画面：上边留 90、下边让开字幕区、左右留 80（像素按 1080 高算）
+    const mX = 80 * U, ex = x + L.dx * U * k, ey = Math.min(H - 230 * U, Math.max(95 * U, y + L.dy * U * k));
+    g.font = `${L.weight} ${L.size * U}px ${L.font}`;
+    const tw = g.measureText(L.text).width + 34 * U;
+    const exC = s > 0 ? Math.min(ex, W - mX - tw) : Math.max(ex, mX + tw);
+    g.globalAlpha = o; g.strokeStyle = L.line; g.fillStyle = L.line; g.lineWidth = 2.4 * U;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(exC, ey); g.lineTo(exC + s * 22 * U * k, ey); g.stroke();
+    g.beginPath(); g.arc(x, y, 5.5 * U, 0, Math.PI * 2); g.fill();
+    g.globalAlpha = o * k; g.textBaseline = 'middle'; g.textAlign = s > 0 ? 'left' : 'right';
+    const tx = exC + s * 34 * U;
+    g.font = `${L.weight} ${L.size * U}px ${L.font}`;
+    outlined(L.text, tx, ey - (L.sub ? L.size * U * .32 : 0), L.size * U, L.color, L.stroke, .18);
+    if (L.sub) { const ss = Math.max(30, L.size * .62) * U; g.font = `500 ${ss}px ${FONT.cn}`; outlined(L.sub, tx, ey + L.size * U * .6, ss, L.subColor, L.stroke, .18); }
+    g.globalAlpha = 1;
+  }
+}
+function drawTexts(t) {
+  for (const T of texts) {
+    const o = win(t, T.t0, T.t1, .35, .3); if (o <= 0) continue;
+    const k = r(t, T.t0, .5), d = (1 - k) * 40 * U;
+    const dx = T.from === 'left' ? -d : T.from === 'right' ? d : 0, dy = T.from === 'up' ? -d : T.from === 'down' ? d : 0;
+    g.globalAlpha = o; g.textAlign = T.align; g.textBaseline = 'middle';
+    const lines = String(T.text).split('\n'), lh = T.size * U * (T.lineHeight || 1.25);
+    g.font = `${T.weight} ${T.size * U}px ${T.font}`;
+    if (T.box) {   // 字下面垫一块底色（印章、小牌子）
+      const tw = Math.max(...lines.map(l => g.measureText(l).width)), pad = T.size * U * .28;
+      const bw = tw + pad * 2, bh = lh * lines.length + pad * 2 - (lh - T.size * U);
+      const bx = (T.align === 'left' ? T.x * W : T.align === 'right' ? T.x * W - tw : T.x * W - tw / 2) - pad + dx;
+      g.fillStyle = T.box; g.beginPath(); g.roundRect(bx, T.y * H + dy - T.size * U / 2 - pad, bw, bh, T.size * U * (T.radius ?? .12)); g.fill();
+    }
+    lines.forEach((l, i) => outlined(l, T.x * W + dx, T.y * H + dy + i * lh, T.size * U, T.color, T.stroke, .14));
+    g.globalAlpha = 1;
+  }
+}
+function drawTags(t) {
+  for (const T of tags) {
+    const a = r(t, T.t0, .55), b = 1 - r(t, T.t1, .45); const o = Math.min(a, b); if (o <= 0) continue;
+    const dx = (1 - a) * -60 * U + (1 - b) * -40 * U;
+    g.globalAlpha = o; g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+    g.font = `500 ${28 * U}px ${FONT.mono}`;
+    outlined(`PART ${T.no}`, 115 * U + dx, 131 * U, 28 * U, theme.ink2 || '#6B6B65', theme.bg || null, .4);
+    g.font = `800 ${74 * U}px ${FONT.heavy}`;
+    outlined(T.title, 112 * U + dx, 212 * U, 74 * U, theme.ink || '#222', theme.bg || null, .28);
+    g.globalAlpha = 1;
+  }
+}
+function drawCorners() {
+  if (!theme.corners) return;
+  const i = 55 * U, len = 60 * U; g.strokeStyle = theme.ink || '#222'; g.lineWidth = 2.5 * U;
+  for (const [x, y, sx, sy] of [[i, i, 1, 1], [W - i, i, -1, 1], [i, H - i, 1, -1], [W - i, H - i, -1, -1]]) {
+    g.beginPath(); g.moveTo(x, y + sy * len); g.lineTo(x, y); g.lineTo(x + sx * len, y); g.stroke();
+  }
+}
+
+// ---------- 声音：音效全用代码合成，不用文件 ----------
+const AC = window.AudioContext || window.webkitAudioContext;
+let ac = null, master = null, bus = null, recDest = null, noise = null;
+function audio() {
+  if (ac) return ac;
+  ac = new AC();
+  master = ac.createGain(); master.gain.value = .9; master.connect(ac.destination);
+  bus = ac.createGain(); bus.gain.value = .7; bus.connect(master);
+  if (ac.createMediaStreamDestination) { recDest = ac.createMediaStreamDestination(); master.connect(recDest); }
+  noise = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  const d = noise.getChannelData(0), R = rng(7); for (let i = 0; i < d.length; i++) d[i] = R() * 2 - 1;
+  return ac;
+}
+const env = (p, t, a, peak, d) => { p.setValueAtTime(.0001, t); p.exponentialRampToValueAtTime(Math.max(.0002, peak), t + a); p.exponentialRampToValueAtTime(.0001, t + a + d); };
+const osc = (type, f, t, dur) => { const o = ac.createOscillator(); o.type = type; o.frequency.setValueAtTime(f, t); o.start(t); o.stop(t + dur); return o; };
+const nsrc = (t, dur) => { const s = ac.createBufferSource(); s.buffer = noise; s.loop = true; s.start(t, Math.random() * .5); s.stop(t + dur); return s; };
+const SFX = {
+  pop(v = 1) { const t = ac.currentTime, o = osc('sine', 760, t, .3), gn = ac.createGain(); o.frequency.exponentialRampToValueAtTime(190, t + .12); env(gn.gain, t, .004, .55 * v, .17); o.connect(gn).connect(bus); },
+  tick(v = 1) { const t = ac.currentTime, o = osc('triangle', 2300, t, .08), gn = ac.createGain(); env(gn.gain, t, .002, .22 * v, .045); o.connect(gn).connect(bus); },
+  ding(v = 1) { const t = ac.currentTime; [[1046, .3], [2886, .1], [5650, .04]].forEach(([f, a]) => { const o = osc('sine', f, t, 1.8), gn = ac.createGain(); env(gn.gain, t, .005, a * v, 1.5); o.connect(gn).connect(bus); }); },
+  thud(v = 1) { const t = ac.currentTime, o = osc('sine', 120, t, .4), gn = ac.createGain(); o.frequency.exponentialRampToValueAtTime(42, t + .22); env(gn.gain, t, .005, .75 * v, .3); o.connect(gn).connect(bus);
+    const n = nsrc(t, .2), f = ac.createBiquadFilter(), g2 = ac.createGain(); f.type = 'lowpass'; f.frequency.value = 320; env(g2.gain, t, .002, .35 * v, .12); n.connect(f).connect(g2).connect(bus); },
+  whoosh(v = 1, dur = .5) { const t = ac.currentTime, n = nsrc(t, dur + .05), f = ac.createBiquadFilter(), gn = ac.createGain(); f.type = 'bandpass'; f.Q.value = 1.1;
+    f.frequency.setValueAtTime(260, t); f.frequency.exponentialRampToValueAtTime(2600, t + dur * .55); f.frequency.exponentialRampToValueAtTime(600, t + dur);
+    env(gn.gain, t, dur * .45, .32 * v, dur * .55); n.connect(f).connect(gn).connect(bus); },
+  rise(v = 1, dur = 1) { const t = ac.currentTime, o = osc('sawtooth', 160, t, dur + .05), n = nsrc(t, dur + .05), f = ac.createBiquadFilter(), gn = ac.createGain();
+    o.frequency.exponentialRampToValueAtTime(720, t + dur); f.type = 'lowpass'; f.frequency.setValueAtTime(400, t); f.frequency.exponentialRampToValueAtTime(5200, t + dur);
+    gn.gain.setValueAtTime(.0001, t); gn.gain.exponentialRampToValueAtTime(.16 * v, t + dur); gn.gain.exponentialRampToValueAtTime(.0001, t + dur + .05);
+    o.connect(f); n.connect(f); f.connect(gn).connect(bus); },
+  click(v = 1) { const t = ac.currentTime, n = nsrc(t, .03), f = ac.createBiquadFilter(), gn = ac.createGain(); f.type = 'highpass'; f.frequency.value = 2500; env(gn.gain, t, .001, .3 * v, .02); n.connect(f).connect(gn).connect(bus); },
+};
+let cues = [];
+function fireCues(a, b) { if (!ac) return; for (const c of cues) if (c.t > a && c.t <= b) { try { SFX[c.name]?.(c.v ?? 1, c.dur); } catch (e) { console.warn(e); } } }
+
+// ---------- 时间、播放、配音 ----------
+let customRender = null;   // 风格要后期（发光、水墨）时，用 k.setRender(t => composer.render()) 换掉默认渲染
+let DUR = 10, FPS = 30, playing = false, startPerf = 0, pausedAt = 0, lastT = 0, update = null, recorder = null;
+let voiceEl = null, voiceNode = null;
+const now = () => performance.now() / 1000;
+const filmT = () => voiceEl && playing && !AUTO ? voiceEl.currentTime : playing ? now() - startPerf : pausedAt;
+function play() {
+  if (playing) return;
+  if (pausedAt >= DUR - .01) seek(0);
+  audio(); ac.resume?.();
+  startPerf = now() - pausedAt; playing = true;
+  if (voiceEl && !AUTO) { voiceEl.currentTime = pausedAt; voiceEl.play(); }
+}
+function pause() { if (!playing) return; pausedAt = Math.min(filmT(), DUR); playing = false; voiceEl?.pause(); }
+function seek(t) { t = Math.max(0, Math.min(DUR, t)); pausedAt = t; startPerf = now() - t; lastT = t; if (voiceEl) voiceEl.currentTime = t; }
+function loadVoice(url) {
+  voiceEl = new Audio(url); voiceEl.preload = 'auto';
+  voiceEl.addEventListener('loadedmetadata', () => { DUR = Math.max(DUR, voiceEl.duration); });
+  audio(); voiceNode = ac.createMediaElementSource?.(voiceEl); voiceNode?.connect(master);
+  bus.gain.value = .45;   // 有配音时音效让一让
+}
+
+function renderAt(t) {
+  if (update) update(t);
+  if (customRender) customRender(t); else renderer.render(scene, camera);
+  g.globalAlpha = 1; g.clearRect(0, 0, W, H);
+  g.drawImage(renderer.domElement, 0, 0, W, H);
+  drawCorners(); drawTags(t); drawLabels(t); drawTexts(t); drawCaption(t);
+}
+const ui = { play: document.getElementById('bPlay'), seek: document.getElementById('seek'), tm: document.getElementById('tm') };
+let dragging = false;
+function loop() {
+  let t = Math.min(filmT(), DUR);
+  if (playing && t > lastT && t - lastT < .5) fireCues(lastT, t);
+  lastT = t;
+  renderAt(t);
+  ui.play.textContent = playing ? '暂停' : '播放';
+  if (!dragging) ui.seek.value = String(Math.round(t / DUR * 1000));
+  ui.tm.textContent = t.toFixed(1) + ' / ' + DUR.toFixed(1) + 's';
+  if (playing && t >= DUR) { pause(); pausedAt = DUR; if (recorder) setTimeout(() => recorder.stop(), 400); }
+  requestAnimationFrame(loop);
+}
+
+// ---------- 录成视频（浏览器自带录制，录的就是画面＋音效＋配音） ----------
+function record() {
+  audio(); ac.resume?.();
+  const tracks = [...out.captureStream(FPS).getVideoTracks()];
+  if (recDest) tracks.push(...recDest.stream.getAudioTracks());
+  const types = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+  const mime = types.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+  if (!mime) { alert('这个浏览器不支持录制，换最新版 Chrome 试试'); return; }
+  const chunks = [], rec = new MediaRecorder(new MediaStream(tracks), { mimeType: mime, videoBitsPerSecond: 16e6 * SCALE * SCALE });
+  rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+  rec.onstop = () => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type: mime }));
+    a.download = '3D动画.' + (mime.includes('mp4') ? 'mp4' : 'webm'); a.click();
+    recorder = null; document.body.classList.remove('rec');
+  };
+  pause(); seek(0); document.body.classList.add('rec'); recorder = rec; rec.start(250);
+  setTimeout(play, 300);
+}
+
+// ---------- 入口：场景在文件最后调用 start({...}) ----------
+function parseSRT(s) {
+  const toS = x => { const m = String(x).trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/); return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] + +m[4] / 1000 : 0; };
+  const res = [];
+  for (const blk of String(s).replace(/\r/g, '').split(/\n\s*\n/)) {
+    const ls = blk.trim().split('\n'), i = ls.findIndex(l => l.includes('-->')); if (i < 0) continue;
+    const [a, b] = ls[i].split('-->'), text = ls.slice(i + 1).join(' ').trim(); if (text) res.push([toS(a), toS(b), text]);
+  }
+  return res;
+}
+async function start(film) {
+  // 先等字体到位，不然第一帧和字贴图会用错字体
+  try { await Promise.all(['800 80px TitleHeavy', `600 60px ${FONT.cn}`, `400 60px ${FONT.kai}`, `400 60px ${FONT.song}`].map(f => document.fonts.load(f, '中文'))); } catch (e) {}
+  [W, H] = RATIOS[film.ratio || '16:9'] || RATIOS['16:9'];
+  W *= SCALE; H *= SCALE; U = Math.min(W, H) / 1080;
+  out.width = W; out.height = H; renderer.setSize(W, H, false); fit();
+  FPS = film.fps || 30;
+  theme = { bg: '#202020', ink: '#222', ink2: '#6B6B65', ...(film.theme || {}) };
+  scene.background = new THREE.Color(theme.bg);
+  captions = film.srt ? parseSRT(film.srt) : (film.captions || []);
+  DUR = film.seconds || (captions.length ? captions[captions.length - 1][1] + .8 : 10);
+  camera = new THREE.PerspectiveCamera(32, W / H, .1, 500); camera.position.set(8, 6, 10); camera.lookAt(0, 0, 0);
+  for (const c of film.sfx || []) cues.push({ t: c[0], name: c[1], ...(c[2] || {}) });
+  const kit = {
+    THREE, scene, renderer, W, H, U, FONT, E, r, win, stag, pop, lerp, clamp01, rng,
+    get camera() { return camera; },
+    setCamera(c) { camera = c; },
+    setRender(fn) { customRender = fn; },                 // 自己接管渲染（比如 EffectComposer），fn(t) 里把这一帧画到 renderer 上
+    px: n => n * U,
+    beats: captions.map(c => c[0]),                       // 每句字幕（或配音每句）开始的时间
+    sfx(t, name, o = {}) { cues.push({ t, name, ...o }); },
+    label(o) { labels.push({ dx: 160, dy: -110, size: 46, weight: 700, font: FONT.cn, color: theme.ink, line: theme.ink, stroke: theme.bg, subColor: theme.ink2, ...o }); },
+    text(o) { texts.push({ x: .5, y: .45, size: 84, weight: 800, font: FONT.heavy, color: theme.ink, stroke: null, align: 'center', from: 'up', ...o }); },
+    tag(o) { tags.push(o); },
+    textTexture, textPlane, thickText, edges,
+  };
+  update = (await film.build(kit)) || null;   // build 可以是 async：里面能 await import('three/addons/…') 加载扩展
+  for (const m of lineMats) { m.resolution.set(W, H); m.linewidth = m.userData.w * U; }
+  if (film.voice) loadVoice(film.voice);
+  window.__film = { duration: () => DUR, seek: t => { pause(); seek(t); renderAt(t); }, play, pause };
+  renderAt(0);
+  requestAnimationFrame(loop);
+  if (AUTO) { document.getElementById('hint').style.display = 'none'; play(); }
+}
+
+// ---------- 按钮 ----------
+const hint = document.getElementById('hint');
+hint.onclick = () => { hint.style.display = 'none'; play(); };
+document.getElementById('bPlay').onclick = () => playing ? pause() : play();
+document.getElementById('bRe').onclick = () => { seek(0); play(); };
+document.getElementById('bRec').onclick = record;
+ui.seek.oninput = () => { dragging = true; pause(); seek(+ui.seek.value / 1000 * DUR); };
+ui.seek.onchange = () => { dragging = false; };
+document.getElementById('fVoice').onchange = e => { const f = e.target.files[0]; if (f) { pause(); loadVoice(URL.createObjectURL(f)); seek(0); } };
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); hint.style.display = 'none'; playing ? pause() : play(); }
+  if (e.key === 'r' || e.key === 'R') { seek(0); play(); }
+});
+// ===================== 底座到此结束 =====================
+
+
+// ===================== 场景：打工人一天的五个时刻（霓虹招牌）=====================
+// 分段：0–3.6 早八赶地铁｜3.6–7.2 中午点外卖｜7.2–10.8 下午开会｜10.8–14.4 晚上加班｜14.4–20 深夜宵夜
+// 每段：镜头沿街往里推到下一块招牌前停住、转头看它 → 招牌"滋啦"闪两下亮稳 → 时间标注出来
+start({
+  ratio: '4:3',
+  seconds: 20,
+  theme: { bg: '#0B0B14', ink: '#FFFFFF', ink2: '#B9B9D0', capColor: '#FFFFFF', capStroke: 'rgba(0,0,0,.7)' },
+  captions: [
+    [0.0, 3.6, '早八一路小跑赶地铁'],
+    [3.6, 7.2, '中午靠一份外卖续命'],
+    [7.2, 10.8, '下午的会一个接一个'],
+    [10.8, 14.4, '晚上工位的灯还亮着'],
+    [14.4, 20.0, '再晚也要好好吃顿宵夜'],
+  ],
+  sfx: [],
+  async build(k) {
+    // —— 霓虹招牌小工具 ——
+    const { THREE, scene } = k;
+    scene.background = new THREE.Color('#0B0B14');
+    scene.fog = new THREE.FogExp2('#0B0B14', .018);
+    scene.add(new THREE.HemisphereLight('#5566AA', '#0B0B14', .9));
+    const moon = new THREE.DirectionalLight('#7F95FF', .8); moon.position.set(4, 12, -10); scene.add(moon);   // 一点蓝色月光，楼的轮廓看得出来
+    const NEON = { pink: '#FF3D7F', cyan: '#2EF2FF', yellow: '#FFC857', green: '#39FF88', purple: '#B26BFF' };
+    // 发光：加载 three 的后期扩展，接管渲染
+    const { EffectComposer } = await import('three/addons/postprocessing/EffectComposer.js');
+    const { RenderPass } = await import('three/addons/postprocessing/RenderPass.js');
+    const { UnrealBloomPass } = await import('three/addons/postprocessing/UnrealBloomPass.js');
+    const { OutputPass } = await import('three/addons/postprocessing/OutputPass.js');
+    function neonRender(strength = .8) {
+      const composer = new EffectComposer(k.renderer); composer.setPixelRatio(1); composer.setSize(k.W, k.H);
+      composer.addPass(new RenderPass(scene, k.camera));
+      const bloom = new UnrealBloomPass(new THREE.Vector2(k.W, k.H), strength, .45, .3); composer.addPass(bloom);
+      composer.addPass(new OutputPass());
+      k.setRender(() => composer.render()); return bloom;
+    }
+    // 一块霓虹招牌：text 中文，color 霓虹色；vertical: true 是竖招牌（字从上往下）
+    // 返回 Group，set(v) 设亮度 0–1（0 是灭着的灯管，1 是全亮）
+    function neonSign(text, color = NEON.pink, o = {}) {
+      const chars = [...text], vert = !!o.vertical, size = 200, pad = 70;
+      const c = document.createElement('canvas'), x = c.getContext('2d');
+      c.width = vert ? size + pad * 2 : chars.length * size * 1.05 + pad * 2; c.height = vert ? chars.length * size * 1.08 + pad * 2 : size + pad * 2;
+      const draw = (glow) => { x.clearRect(0, 0, c.width, c.height); x.font = `900 ${size}px ${o.font || k.FONT.heavy}`; x.textAlign = 'center'; x.textBaseline = 'middle'; x.lineJoin = 'round';
+        chars.forEach((ch, i) => { const cx = vert ? c.width / 2 : pad + size * 1.05 * (i + .5), cy = vert ? pad + size * 1.08 * (i + .5) : c.height / 2;
+          if (glow) { x.shadowColor = color; x.shadowBlur = 40; x.strokeStyle = color; x.lineWidth = 14; x.strokeText(ch, cx, cy); x.shadowBlur = 0; x.strokeStyle = '#FFFFFF'; x.lineWidth = 4; x.strokeText(ch, cx, cy); }
+          else { x.strokeStyle = 'rgba(200,200,220,.35)'; x.lineWidth = 6; x.strokeText(ch, cx, cy); } }); };
+      draw(true); const onTex = new THREE.CanvasTexture(c); onTex.colorSpace = THREE.SRGBColorSpace;
+      const c2 = c.cloneNode(); const x2 = c2.getContext('2d'); draw(false); x2.drawImage(c, 0, 0); draw(true);
+      const offTex = new THREE.CanvasTexture(c2); offTex.colorSpace = THREE.SRGBColorSpace;
+      const h = o.h || (vert ? chars.length * .9 : 1.1), w = h * c.width / c.height, g = new THREE.Group();
+      const board = new THREE.Mesh(new THREE.BoxGeometry(w * 1.04, h * 1.04, .12), new THREE.MeshStandardMaterial({ color: '#111118', roughness: .6, metalness: .3 })); board.position.z = -.08; board.castShadow = false;
+      const frame = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(w * 1.04, h * 1.04, .12)), new THREE.LineBasicMaterial({ color: '#555566' })); frame.position.z = -.08;
+      const off = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: offTex, transparent: true, toneMapped: false }));
+      const on = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: onTex, transparent: true, toneMapped: false, blending: THREE.AdditiveBlending, depthWrite: false })); on.position.z = .01;
+      const lamp = new THREE.PointLight(color, 0, 9, 1.6); lamp.position.set(0, -h * .2, .9);
+      g.add(board, frame, off, on, lamp); g.w = w; g.h = h;
+      g.set = v => { v = k.clamp01(v); on.material.opacity = v; on.visible = v > .01; lamp.intensity = v * (o.light ?? 6); };
+      g.set(0); return g;
+    }
+    // 灯管亮起来：t0 之前灭着，先闪两下，0.5 秒后亮稳（稳了以后带一点点抖动）
+    function flick(t, t0) { const u = t - t0; if (u < 0) return 0; if (u < .5) return [1, 0, 1, .2, 1, 0, 1, 1][Math.floor(u / .0625)]; return .94 + .06 * Math.sin(t * 37 + t0 * 11) * Math.sin(t * 13); }
+    // 楼：深色方块，窗户零星亮着（seed 决定哪些亮）
+    function building(w = 6, h = 12, d = 5, seed = 1) {
+      const R = k.rng(seed), g = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshStandardMaterial({ color: '#2A2A3C', roughness: .85 })); body.position.y = h / 2; g.add(body);
+      const winMat = [new THREE.MeshBasicMaterial({ color: '#FFD9A0', toneMapped: false }), new THREE.MeshBasicMaterial({ color: '#9FC7FF', toneMapped: false }), new THREE.MeshBasicMaterial({ color: '#232333' })];
+      for (let fy = 3.2; fy < h - 1; fy += 2.2) for (let fx = -w / 2 + 1; fx < w / 2 - .6; fx += 1.6) {
+        const m = new THREE.Mesh(new THREE.PlaneGeometry(.8, 1.1), winMat[R() < .25 ? 0 : R() < .35 ? 1 : 2]); m.position.set(fx + .4, fy, d / 2 + .01); g.add(m); }
+      return g;
+    }
+    // 湿地面：深色、能映出一点光
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(80, 200), new THREE.MeshStandardMaterial({ color: '#0E0E16', roughness: .35, metalness: .4 }));
+    ground.rotation.x = -Math.PI / 2; scene.add(ground);
+    // 相机：人眼高度看街
+    k.camera.fov = 35; k.camera.position.set(0, 1.6, 10); k.camera.lookAt(0, 3, 0); k.camera.updateProjectionMatrix();
+
+    neonRender(.8);
+    const V = (x, y, z) => new THREE.Vector3(x, y, z);
+
+    // ================= 街 =================
+    const STREET = 4.5;                       // 街心到两边楼面的距离
+    // 窗户压暗、亮的少一点：主角是招牌，窗户只做背景里零星的灯
+    const winLit = new THREE.MeshBasicMaterial({ color: '#C28E55', toneMapped: false });
+    const winBlue = new THREE.MeshBasicMaterial({ color: '#5E7AAE', toneMapped: false });
+    const winDark = new THREE.MeshBasicMaterial({ color: '#1E1E2C' });
+    const RWin = k.rng(31);
+    const shutterMat = new THREE.MeshStandardMaterial({ color: '#1C1C2A', roughness: .7, metalness: .3 });
+    const shopMat = new THREE.MeshStandardMaterial({ color: '#2A2018', emissive: '#4A2E18', emissiveIntensity: .5, roughness: .8 });
+    const allWins = [];
+    const RB = k.rng(42);
+    for (const side of [-1, 1]) {
+      let z = 16, n = 0;
+      while (z > -78) {
+        const w = 5 + RB() * 4, h = 10 + RB() * 12, d = 6;
+        const b = building(w, h, d, 100 + n + (side > 0 ? 50 : 0));
+        b.children.forEach((m, i) => { if (i > 0) { const q = RWin(); m.material = q < .14 ? winLit : q < .2 ? winBlue : winDark; allWins.push(m); } });
+        // 一楼：卷帘门，偶尔一家还亮着暖光
+        const shop = new THREE.Mesh(new THREE.PlaneGeometry(w * .72, 2.3), RB() < .35 ? shopMat : shutterMat);
+        shop.position.set(0, 1.15, d / 2 + .01); b.add(shop);
+        b.rotation.y = -side * Math.PI / 2;    // 有窗那面朝街心
+        b.position.set(side * (STREET + d / 2), 0, z - w / 2);
+        scene.add(b);
+        z -= w + .25; n++;
+      }
+    }
+    const endB = building(16, 20, 6, 777); endB.children.forEach((m, i) => { if (i > 0) { const q = RWin(); m.material = q < .14 ? winLit : q < .2 ? winBlue : winDark; } }); endB.position.set(0, 0, -84); scene.add(endB);   // 街尽头
+    // 人行道、路面虚线
+    const walkMat = new THREE.MeshStandardMaterial({ color: '#181824', roughness: .55, metalness: .3 });
+    for (const side of [-1, 1]) {
+      const sw = new THREE.Mesh(new THREE.BoxGeometry(1.6, .15, 100), walkMat); sw.position.set(side * (STREET - .8), .075, -32); scene.add(sw);
+    }
+    const dashMat = new THREE.MeshStandardMaterial({ color: '#3A3A4C', roughness: .5 });
+    for (let z = 12; z > -76; z -= 4.5) { const m = new THREE.Mesh(new THREE.PlaneGeometry(.14, 1.8), dashMat); m.rotation.x = -Math.PI / 2; m.position.set(0, .01, z); scene.add(m); }
+    // 偶尔一盏窗灯亮了又灭（按时间算）
+    const RW = k.rng(9), blinkers = [];
+    for (let i = 0; i < 46; i++) blinkers.push({ m: allWins[Math.floor(RW() * allWins.length)], per: 3 + RW() * 5, ph: RW() * 10, duty: .45 + RW() * .4, lit: RW() < .7 ? winLit : winBlue });
+
+    // ================= 招牌 =================
+    const bracketMat = new THREE.MeshStandardMaterial({ color: '#30303C', roughness: .5, metalness: .7 });
+    // 把招牌从墙上伸出来挂好：正面朝 +z，稍微朝街心转一点
+    function mount(sign, side, z, y, yaw = .28) {
+      const cx = side * (STREET - .3 - sign.w * .52);
+      sign.position.set(cx, y, z); sign.rotation.y = -side * yaw; scene.add(sign);
+      const L = STREET - Math.abs(cx);
+      for (const dy of [-sign.h * .32, sign.h * .32]) {
+        const br = new THREE.Mesh(new THREE.BoxGeometry(L, .07, .07), bracketMat);
+        br.position.set(side * (STREET - L / 2), y + dy, z - .32); scene.add(br);
+      }
+      return cx;
+    }
+    // 五个时刻（最后一块"宵夜"横跨街道，单独做）
+    const MAIN = [
+      { text: '赶地铁', color: NEON.cyan,   side: -1, z: -6,  y: 5.4, vert: true,  time: '08:00', sub: '早八' },
+      { text: '点外卖', color: NEON.yellow, side: 1,  z: -16, y: 5.6, vert: true,  time: '12:00', sub: '中午' },
+      { text: '开会',   color: NEON.purple, side: -1, z: -26, y: 5.3, vert: false, time: '15:00', sub: '下午' },
+      { text: '加班',   color: NEON.green,  side: 1,  z: -36, y: 5.6, vert: true,  time: '21:00', sub: '晚上' },
+    ];
+    for (const s of MAIN) {
+      s.sign = neonSign(s.text, s.color, s.vert ? { vertical: true, h: [...s.text].length * 1.0, light: 9 } : { h: 1.4, light: 9 });
+      s.x = mount(s.sign, s.side, s.z, s.y, s.vert ? .28 : .18);
+    }
+    // 街上其它老招牌：没在讲的，要么灭着，要么暗暗亮着，有的接触不良
+    const FILL = [
+      ['旅馆', NEON.pink,   -1,   3,  7.0, true,  'dim'],
+      ['烧腊', NEON.yellow,  1,   0,  7.2, false, 'off'],
+      ['理发', NEON.cyan,    1,  -9,  6.9, true,  'bad'],
+      ['冰室', NEON.green,  -1, -12,  7.4, false, 'off'],
+      ['药房', NEON.green,  -1, -19,  6.9, true,  'dim'],
+      ['茶餐厅', NEON.pink,  1, -23,  7.5, false, 'off'],
+      ['五金', NEON.cyan,    1, -29,  6.9, true,  'dim'],
+      ['麻将', NEON.purple, -1, -32,  7.4, false, 'bad'],
+      ['牙科', NEON.cyan,   -1, -40,  6.9, true,  'off'],
+      ['夜市', NEON.yellow,  1, -43,  7.4, false, 'dim'],
+    ].map(([text, color, side, z, y, vert, mode], i) => {
+      const sign = neonSign(text, color, vert ? { vertical: true, h: [...text].length * .7, light: 0 } : { h: .8, light: 0 });
+      mount(sign, side, z, y, vert ? .28 : .15);
+      return { sign, mode, seed: i * 1.7 };
+    });
+
+    // —— 最后一块：横跨街道的"宵夜"，左边一碗冒热气的面 ——
+    function neonPathTex(w, h, color, paths) {
+      const mk = glow => { const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d'); x.lineCap = 'round'; x.lineJoin = 'round';
+        if (glow) { x.shadowColor = color; x.shadowBlur = 40; x.strokeStyle = color; x.lineWidth = 14; paths(x); x.shadowBlur = 0; x.strokeStyle = '#FFFFFF'; x.lineWidth = 4; paths(x); }
+        else { x.strokeStyle = 'rgba(200,200,220,.35)'; x.lineWidth = 6; paths(x); }
+        const tx = new THREE.CanvasTexture(c); tx.colorSpace = THREE.SRGBColorSpace; return tx; };
+      return { on: mk(true), off: mk(false) };
+    }
+    function neonBowl(color, h) {
+      const CW = 560, CH = 480, w = h * CW / CH, g = new THREE.Group();
+      const bowl = neonPathTex(CW, CH, color, x => {
+        x.beginPath(); x.moveTo(80, 250); x.lineTo(480, 250); x.stroke();                 // 碗口
+        x.beginPath(); x.arc(280, 250, 175, 0, Math.PI); x.stroke();                      // 碗身
+        x.beginPath(); x.moveTo(220, 452); x.lineTo(340, 452); x.stroke();                // 碗底
+        x.beginPath(); x.moveTo(340, 236); x.lineTo(470, 58); x.stroke();                 // 筷子
+        x.beginPath(); x.moveTo(372, 240); x.lineTo(505, 82); x.stroke();
+      });
+      const steam = neonPathTex(CW, CH, color, x => {
+        for (const sx of [150, 215, 280]) { x.beginPath(); x.moveTo(sx, 215); x.bezierCurveTo(sx - 40, 172, sx + 40, 128, sx, 78); x.stroke(); }
+      });
+      const plane = (tex, add, z) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, transparent: true, toneMapped: false, ...(add ? { blending: THREE.AdditiveBlending, depthWrite: false } : {}) })); m.position.z = z; g.add(m); return m; };
+      plane(bowl.off, false, 0); plane(steam.off, false, .002);
+      const bOn = plane(bowl.on, true, .01), sOn = plane(steam.on, true, .012);
+      g.w = w; g.h = h;
+      g.set = (v, s = v) => { bOn.material.opacity = v; bOn.visible = v > .01; sOn.material.opacity = s; sOn.visible = s > .01; };
+      g.set(0); return g;
+    }
+    const XZ = -48, XY = 6.0, XH = 2.1;
+    const cross = new THREE.Group(); cross.position.set(0, XY, XZ); scene.add(cross);
+    const xiao = neonSign('宵夜', NEON.pink, { h: XH, light: 10 });
+    xiao.remove(xiao.children[0], xiao.children[1]);   // 用下面那块大底板
+    xiao.position.x = 1.25; cross.add(xiao);
+    const bowl = neonBowl(NEON.pink, XH); bowl.position.x = -2.05; cross.add(bowl);
+    const BW = 6.9, BH = 2.5;
+    const bigBoard = new THREE.Mesh(new THREE.BoxGeometry(BW, BH, .14), new THREE.MeshStandardMaterial({ color: '#111118', roughness: .6, metalness: .3 }));
+    bigBoard.position.z = -.09; cross.add(bigBoard);
+    const bigFrame = new THREE.LineSegments(new THREE.EdgesGeometry(bigBoard.geometry), new THREE.LineBasicMaterial({ color: '#555566' })); bigFrame.position.z = -.09; cross.add(bigFrame);
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(STREET * 2, .16, .16), bracketMat); beam.position.set(0, XY + BH / 2 + .75, XZ - .1); scene.add(beam);
+    for (const bx of [-2.6, 2.6]) { const rod = new THREE.Mesh(new THREE.BoxGeometry(.05, .75, .05), bracketMat); rod.position.set(bx, XY + BH / 2 + .375, XZ - .1); scene.add(rod); }
+    const xLight = new THREE.PointLight(NEON.pink, 0, 22, 1.4); xLight.position.set(0, -1.8, 1.6); cross.add(xLight);   // 把粉光洒到湿地面上
+
+    // ================= 雨丝 =================
+    const N = 1800, RR = k.rng(5), drops = [];
+    for (let i = 0; i < N; i++) drops.push([-STREET + RR() * STREET * 2, -62 + RR() * 76, RR() * 14, 8 + RR() * 4]);
+    const rp = new Float32Array(N * 6), rg = new THREE.BufferGeometry();
+    rg.setAttribute('position', new THREE.BufferAttribute(rp, 3));
+    const rain = new THREE.LineSegments(rg, new THREE.LineBasicMaterial({ color: '#8EA2D8', transparent: true, opacity: .22, depthWrite: false }));
+    rain.frustumCulled = false; scene.add(rain);
+
+    // ================= 时间线 =================
+    const M = [0.2, 3.6, 7.2, 10.8, 14.4];        // 镜头开始推
+    const D = [1.6, 1.5, 1.5, 1.5, 1.9];          // 推多久
+    const F = M.map((m, i) => m + D[i] - .2);      // 招牌开始闪
+    const poses = [{ p: V(0, 1.6, 10), q: V(0, 3.4, -20) }];
+    for (const s of MAIN) poses.push({ p: V(-s.x * .12, 1.6, s.z + 8.5), q: V(s.x * .7, s.y * .82, s.z) });
+    poses.push({ p: V(0, 1.6, -37), q: V(0, 4.6, XZ) });
+    const cp = V(0, 0, 0), cq = V(0, 0, 0);
+
+    // 字：开场标题、每块招牌的时间标注
+    k.text({ text: '打工人的五个时刻', t0: 0, t1: 1.45, y: .4, size: 100, color: '#FFFFFF', stroke: 'rgba(0,0,0,.7)', from: 'up' });
+    MAIN.forEach((s, i) => k.label({
+      text: s.time, sub: s.sub, size: 64, color: '#FFFFFF', line: s.color, subColor: s.color,
+      at: V(s.x - s.side * s.sign.w * .55, s.y + s.sign.h * .25, s.z), t0: F[i] + .45, t1: M[i + 1] + .1, dx: -s.side * 170, dy: -30,
+    }));
+    k.label({ text: '23:30', sub: '深夜', size: 64, color: '#FFFFFF', line: NEON.pink, subColor: NEON.pink,
+      at: V(BW / 2 - .1, XY - BH / 2 + .1, XZ), t0: F[4] + .6, t1: 21, dx: -120, dy: 150 });
+
+    // 音效：推镜头 whoosh；招牌 click 两下再 thud；最后一块 ding
+    M.forEach(m => k.sfx(m + .05, 'whoosh', { v: .7, dur: .7 }));
+    F.forEach((f, i) => { k.sfx(f, 'click'); k.sfx(f + .125, 'click', { v: .8 }); k.sfx(f + .5, i === 4 ? 'ding' : 'thud', { v: .7 }); });
+
+    // 正在讲的最亮；下一块亮起来后，前一块退到暗一点
+    const level = (i, t) => flick(t, F[i]) * (1 - .5 * (F[i + 1] !== undefined ? k.r(t, F[i + 1] + .3, .8) : 0));
+
+    return (t) => {
+      // 镜头：每段推到下一块招牌前停住
+      let i = -1; for (let j = 0; j < M.length; j++) if (t >= M[j]) i = j;
+      if (i < 0) { cp.copy(poses[0].p); cq.copy(poses[0].q); }
+      else { const u = k.r(t, M[i], D[i], k.E.eio); cp.lerpVectors(poses[i].p, poses[i + 1].p, u); cq.lerpVectors(poses[i].q, poses[i + 1].q, u); }
+      k.camera.position.copy(cp); k.camera.lookAt(cq);
+
+      // 招牌
+      MAIN.forEach((s, j) => s.sign.set(level(j, t)));
+      const v = level(4, t);
+      xiao.set(v); bowl.set(v, v * (.6 + .4 * Math.sin(t * 2.6))); xLight.intensity = v * 26;
+      for (const f of FILL) {
+        if (f.mode === 'dim') f.sign.set(.26 + .03 * Math.sin(t * 23 + f.seed));
+        else if (f.mode === 'bad') f.sign.set(Math.sin(t * 5.3 + f.seed) * Math.sin(t * 1.7 + f.seed * 3) > .25 ? .3 : .04);
+      }
+
+      // 窗灯
+      for (const b of blinkers) b.m.material = ((t + b.ph) / b.per) % 1 < b.duty ? b.lit : winDark;
+
+      // 雨
+      for (let n = 0; n < N; n++) {
+        const [x, z, y0, sp] = drops[n], y = ((y0 - t * sp) % 14 + 14) % 14, o = n * 6;
+        rp[o] = x + .04; rp[o + 1] = y + .45; rp[o + 2] = z; rp[o + 3] = x; rp[o + 4] = y; rp[o + 5] = z;
+      }
+      rg.attributes.position.needsUpdate = true;
+    };
+  },
+});
+</script>
+</body>
+</html>
